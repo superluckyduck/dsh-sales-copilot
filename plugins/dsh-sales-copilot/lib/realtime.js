@@ -48,14 +48,33 @@ export function createRealtime({ store, llm, log, getOrigin }) {
 
   function buildCard(entry) {
     const heard = String(entry.text ?? '').trim()
-    const matches = store.search(heard, 3)
+    const translation = typeof entry.translation === 'string' ? entry.translation.trim() : ''
+    let matches = store.search(heard, 3)
+    // A customer speaking Chinese into an English recogniser produces garbled
+    // lines ("How do you keep our data sec"), while the caption's machine
+    // translation is usually clean ("您如何保证我们的数据安全"). Match on both
+    // readings and keep the better one, so a mangled original does not show up
+    // as 问答库未命中 when the library actually has the answer.
+    if (translation !== '' && translation.toLowerCase() !== heard.toLowerCase()) {
+      const viaTranslation = store.search(translation, 3)
+      if ((viaTranslation[0]?.confidence ?? 0) > (matches[0]?.confidence ?? 0)) {
+        matches = viaTranslation
+      }
+    }
     const top = matches[0] ?? null
     const usable = top !== null && top.confidence >= MATCH_THRESHOLD
+    if (!usable) {
+      // Keep the exact text of misses so a report of "FAQ disappeared" can be
+      // traced back to what the recogniser actually heard.
+      log(
+        `realtime: FAQ miss seq=${Number(entry.seq) || 0} heard="${heard.slice(0, 90)}" translation="${translation.slice(0, 90)}"`,
+      )
+    }
     return {
       seq: Number(entry.seq) || 0,
       at: typeof entry.at === 'string' ? entry.at : '',
       heard,
-      translation: typeof entry.translation === 'string' ? entry.translation : '',
+      translation,
       matched: usable,
       faq: usable
         ? {

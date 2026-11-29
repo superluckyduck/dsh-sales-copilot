@@ -1521,7 +1521,7 @@ window.__ModuleLoader__.load({
               h('span', { style: LIVE.dot(voiceRoom?.running === true) }),
               h('strong', { style: { fontSize: 13 } }, voiceRoom?.running ? '语音实时对练中' : '语音实时对练'),
               h('span', { style: LIVE.hint }, voiceRoom?.running
-                ? `对话 ${voiceRoom.turns ?? 0} 轮 · ${voiceRoom.speaker === 'customer' ? '你说客户，AI 演销售' : '你说销售，AI 演客户'}`
+                ? `对话 ${voiceRoom.turns ?? 0} 轮${voiceRoom.echoed ? ` · 已过滤 ${voiceRoom.echoed} 句回声` : ''} · ${voiceRoom.speaker === 'customer' ? '你说客户，AI 演销售' : '你说销售，AI 演客户'}`
                 : '开着麦克风连续对话：你说完一句，AI 自动回应并朗读，不用手打'),
               h('span', { style: { flex: 1 } }),
               voiceRoom?.running

@@ -18,6 +18,18 @@
 
 const POLL_MS = 700
 const MIN_LINE_LENGTH = 2
+/**
+ * The AI reply is played through the speakers while capture is mic-only, so the
+ * mic hears its own playback and live-captions transcribes it as another user
+ * turn. Without a guard the room replies to its own voice forever (see the
+ * repeated "Let me confirm that..." lines in the bug report). A spoken reply
+ * stays eligible for echo matching this long after we start saying it.
+ */
+const ECHO_WINDOW_MS = 30000
+/** Minimum token-overlap ratio for treating a caption as the AI's own echo. */
+const ECHO_OVERLAP = 0.8
+/** Below this many tokens, overlap is not trustworthy; fall back to equality. */
+const ECHO_MIN_TOKENS = 3
 
 /** Detect the language of a recognised line: Latin script → en, CJK → zh. */
 function detectLanguage(text) {
@@ -30,14 +42,58 @@ function detectLanguage(text) {
   return latin > cjk * 2 ? 'en' : 'zh'
 }
 
+/** Lowercase, drop punctuation, collapse whitespace — for echo comparison. */
+function normalizeForMatch(text) {
+  return String(text ?? '')
+    .toLowerCase()
+    .replace(/[\s\u3000]+/g, ' ')
+    .replace(/[^\p{L}\p{N} ]/gu, '')
+    .trim()
+}
+
+/** Latin words stay whole; CJK is compared character by character. */
+function matchTokens(text) {
+  return new Set(normalizeForMatch(text).match(/[a-z0-9]+|[\u3400-\u9fff\uf900-\ufaff]/g) ?? [])
+}
+
+/**
+ * Is `heard` the microphone picking up a reply the AI just spoke aloud?
+ * Containment catches cropped/prefixed echoes ("...exact number" vs
+ * "...exact numbers", "How much, let me confirm..." vs "let me confirm...");
+ * token overlap catches lightly mangled ASR. Exact equality also covers short
+ * replies that are too small for a token-ratio test.
+ */
+function isEcho(heard, reply) {
+  const a = normalizeForMatch(heard)
+  const b = normalizeForMatch(reply)
+  if (a === '' || b === '') return false
+  if (a === b) return true
+  if (Math.min(a.length, b.length) >= 12 && (a.includes(b) || b.includes(a))) return true
+  const setA = matchTokens(a)
+  const setB = matchTokens(b)
+  if (setA.size < ECHO_MIN_TOKENS || setB.size < ECHO_MIN_TOKENS) return false
+  let overlap = 0
+  for (const token of setA) if (setB.has(token)) overlap += 1
+  return overlap / Math.min(setA.size, setB.size) >= ECHO_OVERLAP
+}
+
+/** Is a freshly recognised line an echo of any reply spoken in the last few seconds? */
+function isRecentEcho(current, text) {
+  const cutoff = Date.now() - ECHO_WINDOW_MS
+  current.recentReplies = current.recentReplies.filter((reply) => reply.at >= cutoff)
+  return current.recentReplies.some((reply) => isEcho(text, reply.text))
+}
+
+export { isEcho, isRecentEcho }
+
 export function createVoiceRoom({ store, meetingRunner, llm, tts, log, captionsGet, captionsPost, speakText }) {
-  /** @type {{ meetingId: string, mode: string, speaker: string, language: string, since: number, deadline: number, seen: Set<number>, previous: object, busy: boolean, lastError: string|null, lastHeard: string, lastReply: string, turns: number, startedAt: string } | null} */
+  /** @type {{ meetingId: string, mode: string, speaker: string, language: string, since: number, deadline: number, seen: Set<number>, previous: object, busy: boolean, lastError: string|null, lastHeard: string, lastReply: string, replyLanguage: string, turns: number, recentlyEchoed: number, recentReplies: Array<{text: string, at: number}>, startedAt: string } | null} */
   let session = null
   let timer = null
 
   function state() {
     if (session === null) {
-      return { running: false, supported: true, meetingId: '', heard: '', reply: '', error: null, turns: 0, busy: false, tts: typeof tts?.state === 'function' ? tts.state() : null }
+      return { running: false, supported: true, meetingId: '', heard: '', reply: '', error: null, turns: 0, echoed: 0, busy: false, tts: typeof tts?.state === 'function' ? tts.state() : null }
     }
     return {
       running: true,
@@ -52,6 +108,7 @@ export function createVoiceRoom({ store, meetingRunner, llm, tts, log, captionsG
       error: session.lastError,
       busy: session.busy,
       turns: session.turns,
+      echoed: session.recentlyEchoed,
       since: session.since,
       startedAt: session.startedAt,
       tts: typeof tts?.state === 'function' ? tts.state() : null,
@@ -105,6 +162,8 @@ export function createVoiceRoom({ store, meetingRunner, llm, tts, log, captionsG
       lastReply: '',
       replyLanguage: '',
       turns: 0,
+      recentlyEchoed: 0,
+      recentReplies: [],
       startedAt: new Date().toISOString(),
     }
 
@@ -190,6 +249,14 @@ export function createVoiceRoom({ store, meetingRunner, llm, tts, log, captionsG
     current.seen.add(seq)
     const text = String(final.text).trim()
     current.lastHeard = text
+    // The mic picks up the AI reply spoken through the speakers. Drop that echo
+    // instead of answering ourselves again — otherwise the room loops forever.
+    if (isRecentEcho(current, text)) {
+      current.recentlyEchoed += 1
+      current.lastError = null
+      log(`voice-room: ignored echoed AI line seq=${seq} "${text.slice(0, 40)}"`)
+      return
+    }
     current.busy = true
     current.lastError = null
     try {
@@ -236,6 +303,10 @@ export function createVoiceRoom({ store, meetingRunner, llm, tts, log, captionsG
     })
     fresh = result.meeting
     current.lastReply = turn.text
+    // Remember what we are about to say so the mic hearing it back is treated
+    // as an echo, not as the user's next turn.
+    current.recentReplies.push({ text: turn.text, at: Date.now() })
+    if (current.recentReplies.length > 8) current.recentReplies.shift()
     if (typeof speakText === 'function') {
       // Speak the reply in the language it was actually written in.
       const english = replyLang === 'en' || (replySpeaker === 'customer' && turn.role?.language === 'en')

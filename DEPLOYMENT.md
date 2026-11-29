@@ -104,3 +104,21 @@ Verified after a clean remove+install: `open` → window alive + PID file writte
 `close` → process gone + PID file removed + `state {open:false, failure:null}`.
 Tests 34/84/33 all pass. A global Ctrl+Alt+Q hotkey also closes the overlay even
 when locked (click-through).
+
+## Voice practice echo fix (2026-11-28)
+
+Bug: 「语音实时对练」 captured only the mic (`source=mic`) but played each AI
+reply aloud through the speakers. The mic heard that playback (acoustic echo),
+dsh-live-captions transcribed it as the user's next line, and the room replied to
+itself forever — the repeated "Let me confirm that and get back to you with
+exact numbers" lines in the report. The log confirmed turns where `heard` equalled
+the AI's own previous `replied`.
+
+`lib/voice-room.js` now remembers each reply it speaks (last 30s) and drops any
+incoming caption that matches one — exact equality, containment (cropped/prefixed
+echoes), punctuation-insensitive, or ≥80% token overlap (mangled ASR). Matched
+echoes increment a `recentlyEchoed` counter shown in the panel as
+「已过滤 N 句回声」. Genuine user lines and typed messages are unaffected.
+
+New regression test `scripts/echo-test.mjs` (16 cases, all pass). Full suite:
+echo 16/16, selftest 34/34, integration 85/85, client-check 35/35.
