@@ -1160,6 +1160,9 @@ export function registerApi({ ctx, store, log, realtime, meetingRunner, llm, ove
               return
             }
             try {
+              // If a voice practice is live, the mic will hear this playback;
+              // register it so its echo is not filed as the user's next turn.
+              typeof voiceRoom?.noteSpoken === 'function' && voiceRoom.noteSpoken(text)
               const result = await tts.speak({ text, lang: String(body.lang ?? 'en'), rate: Number(body.rate ?? 0) })
               json(response, 200, { ok: true, result, tts: tts.state() })
             } catch (failure) {

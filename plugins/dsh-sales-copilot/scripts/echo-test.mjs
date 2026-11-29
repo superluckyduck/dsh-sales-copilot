@@ -29,6 +29,13 @@ check('ASR cropped echo', isEcho('Let me confirm that and get back to you with e
 check('punctuation-only difference', isEcho('Let me confirm that, and get back to you with exact numbers!', REPLY), true)
 check('lightly mangled ASR', isEcho('let me confirm and get back with exact numbers', REPLY), true)
 
+// Real report: the mic caught only the TAIL of a long spoken reply. The
+// containment branch must still flag it so it never becomes a bogus turn.
+const LONG_REPLY = 'Yes—if an existing customer makes an introduction and the deal closes, 5% of the deal comes back as a service voucher. Is there a particular team you have in mind?'
+const TAIL_ECHO = '5% of the deal comes back as a service voucher. Is there a particular team you have in mind?'
+check('cropped tail of a long reply', isEcho(TAIL_ECHO, LONG_REPLY), true)
+check('short tail of a long reply', isEcho('Is there a particular team you have in mind?', LONG_REPLY), true)
+
 console.log('\n[2] genuine user lines must NOT be suppressed')
 check('unrelated question', isEcho('Can you give us a better price?', REPLY), false)
 check('short greeting', isEcho('Hello', REPLY), false)

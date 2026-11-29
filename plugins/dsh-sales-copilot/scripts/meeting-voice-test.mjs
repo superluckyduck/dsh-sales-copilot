@@ -28,6 +28,32 @@ function check(label, condition, detail) {
   }
 }
 
+/* --- 0. FAQ knowledge is retrieved by relevance, not by position -------- */
+// The migration-credit answer is entry ~19 in the library, well past the old
+// hard-coded first-six slice. A salesperson asked about it must see the real
+// number in its grounding, not a "let me confirm" fallback.
+const faqDir = mkdtempSync(join(tmpdir(), 'sales-copilot-faq-'))
+const storeForFaq = new Store(faqDir, () => {})
+const retrieved = storeForFaq.search('我们原来用竞品有迁移补贴吗？', 6)
+check('FAQ search finds the migration-credit entry', retrieved.some((hit) => hit.answer.includes('5,000')), retrieved.map((r) => r.answer))
+
+const capturedPrompts = []
+const faqLlm = {
+  available: () => true,
+  describe: () => ({ available: true, provider: 'fake', model: 'test' }),
+  ask: async ({ prompt }) => {
+    capturedPrompts.push(prompt)
+    return '可以，凭竞品合同或发票能申请一次性迁移补贴。'
+  },
+  parseJson: (text) => JSON.parse(text),
+}
+const faqRunner = createMeeting({ store: storeForFaq, llm: faqLlm, log: () => {} })
+const faqMeeting = storeForFaq.createMeeting({ title: 'faq-grounding', mode: 'user-customer', roleIds: [] })
+await storeForFaq.addMessage(faqMeeting.id, { speaker: 'customer', text: '我们原来用竞品，有迁移补贴吗？' })
+await faqRunner.salesTurn({ meeting: storeForFaq.getMeeting(faqMeeting.id), language: 'zh' })
+check('sales prompt is grounded with the retrieved subsidy answer', capturedPrompts.some((p) => p.includes('¥5,000')), capturedPrompts.join('\n').slice(0, 400))
+rmSync(faqDir, { recursive: true, force: true })
+
 /* --- 1. seller system prompt ---------------------------------------- */
 const sellerPrompt = buildSalesSystem()
 check('seller prompt exists', sellerPrompt.length > 100)
@@ -93,12 +119,15 @@ const voice = createVoiceRoom({
     return { ok: true }
   },
   speakText: async (text, lang) => { spoken.push({ text, lang }) },
+  echoTailMs: 50, // keep the fast test moving; real sessions use 1200ms
 })
 
 const voiceMeeting = store.createMeeting({ title: 'voice', mode: 'user-customer', roleIds: [] })
 const started = await voice.start({ meeting: voiceMeeting, language: 'zh', durationMs: 100000 })
 check('voice room starts', started.ok === true, started)
 check('voice room switched captions to mic', commands.some((c) => c.action === 'settings' && c.settings?.source === 'mic'), commands)
+check('voice room keeps caption translation on', captionsState.settings?.translate === true, captionsState.settings)
+check('voice room did not disable translation', !commands.some((c) => c.action === 'settings' && c.settings?.translate === false), commands)
 check('voice room started captions', commands.some((c) => c.action === 'start'), commands)
 
 // Push two finalized user lines, as the ASR would produce them.
@@ -130,6 +159,7 @@ check('voice room counted two turns', voice.state().turns === 2, voice.state())
 const stopped = await voice.stop()
 check('voice room stops cleanly', stopped.ok === true)
 check('voice room restored captions settings', commands.some((c) => c.action === 'settings' && c.settings?.source === 'speaker'), commands)
+check('voice room restored translate setting', commands.some((c) => c.action === 'settings' && c.settings?.translate === true && c.settings?.source === 'speaker'), commands)
 check('voice room stopped captions', commands.filter((c) => c.action === 'stop').length >= 1, commands)
 check('voice room state is idle after stop', voice.state().running === false)
 

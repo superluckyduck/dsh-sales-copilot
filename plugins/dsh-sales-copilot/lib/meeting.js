@@ -16,6 +16,7 @@ const SALES_STYLE = [
   '- 输出只能是你当场要说的那句话本身：不要写内心思考、分析、判断过程、引号、旁白、标题或任何解释性文字。',
   '- 只在客户刚说的那句话上继续：先回应他的关注点或异议，再推进到下一步（问需求、给证据、谈方案、约下一步）。',
   '- 用产品资料里的事实说话：报价、版本、实施周期、部署方式、案例只能取自资料，不确定的就说「我确认后给你准确数字」，绝不瞎编。',
+  '- 如果资料里明确给出了客户刚问的那个数字或政策（例如迁移补贴、折扣、退款），必须按资料里的原数字正面回答客户，绝不能推说「资料没写」或「我确认后给你」。',
   '- 每次只说 1–3 句口语，像真人销售，不用列表、不用 Markdown、不自我介绍、不说「作为销售」。',
   '- 不复述客户刚说的话，也不复述自己的开场白；客户没开口前不要长篇介绍。',
   '- 如果客户始终不说话，才用一句开放式问题把话题打开。',
@@ -109,9 +110,69 @@ function transcriptOf(messages) {
     .join('\n')
 }
 
-function factsOf(store, limit = 6) {
-  const entries = [...store.data.qa].slice(0, limit)
-  return entries.map((entry) => `- Q: ${entry.question} | A: ${entry.answer}${entry.answerEn ? ` / ${entry.answerEn}` : ''}`).join('\n')
+/** The most recent thing the customer actually said — our retrieval query. */
+function latestCustomerLine(messages) {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (message?.speaker === 'customer' && String(message.text ?? '').trim() !== '') {
+      return String(message.text).trim()
+    }
+  }
+  return null
+}
+
+/**
+ * Build the factual grounding for one in-character turn by actually consulting
+ * the knowledge sources, instead of handing the model the first six FAQ entries
+ * regardless of what was asked.
+ *
+ * Older versions did `store.data.qa.slice(0, 6)`; the migration-credit answer
+ * lives well past entry six, so the salesperson confidently said "let me
+ * confirm" while the answer sat in the library at a 98% match. Now we:
+ *   1. retrieve the FAQ entries relevant to the latest customer line via the
+ *      same BM25 `store.search()` the fast-check panel uses,
+ *   2. include the product/price knowledge base entries whose names appear in
+ *      the question, and
+ *   3. fall back to a short spine of library entries so an opening turn is not
+ *      knowledge-free.
+ */
+function factsFor(store, query, limit = 6) {
+  const text = String(query ?? '').trim()
+  const lines = []
+  const seen = new Set()
+
+  const addFaq = (entry, prefix = '') => {
+    if (entry === null || entry === undefined || seen.has(entry.id)) return
+    seen.add(entry.id)
+    const qa = prefix ? `${prefix} ` : ''
+    lines.push(`- Q: ${qa}${entry.question} | A: ${entry.answer}${entry.answerEn ? ` / ${entry.answerEn}` : ''}`)
+  }
+
+  // 1. Relevant FAQ hits for what was just said.
+  if (typeof store.search === 'function' && text !== '') {
+    try {
+      for (const hit of store.search(text, limit)) addFaq(hit)
+    } catch {
+      // Retrieval must never break a turn; fall through to the spine below.
+    }
+  }
+
+  // 2. Product / price knowledge base entries mentioned in the question.
+  const products = Array.isArray(store.data?.products) ? store.data.products : []
+  const lower = text.toLowerCase()
+  const mentioned = products.filter((item) => item.name && lower.includes(String(item.name).toLowerCase()))
+  for (const item of mentioned) {
+    const price = item.price ? `${item.priceUnit ?? ''} ¥${item.price}`.trim() : ''
+    const bits = [price, item.cycle, item.fit].filter((part) => part && String(part).trim() !== '')
+    lines.push(`- 产品资料 ${item.name}：${bits.join('；') || '见问答库'}`)
+  }
+
+  // 3. A short spine so an opening turn (no customer line yet) still has facts.
+  if (lines.length === 0) {
+    for (const entry of (store.data?.qa ?? []).slice(0, limit)) addFaq(entry, '（资料）')
+  }
+
+  return lines.join('\n')
 }
 
 export function createMeeting({ store, llm, log }) {
@@ -182,14 +243,14 @@ export function createMeeting({ store, llm, log }) {
    */
   async function salesTurn({ meeting, instruction = '', language = 'auto' } = {}) {
     const lang = language === 'en' || language === 'zh' ? language : 'zh'
-    const product = factsOf(store)
+    const transcript = transcriptOf(meeting.messages)
+    const product = factsFor(store, latestCustomerLine(meeting.messages) ?? instruction)
     if (!llm.available()) {
       const line = lang === 'en'
         ? "Sure — what's your current setup, and what are you looking to improve?"
         : '好的，方便说说您现在用的是什么系统、最想解决哪一块吗？'
       return { text: line, fallback: true }
     }
-    const transcript = transcriptOf(meeting.messages)
     try {
       const raw = await llm.ask({
         system: buildSalesSystem(),
@@ -226,7 +287,8 @@ export function createMeeting({ store, llm, log }) {
     // Voice practice can override the role's default language with the
     // language the user actually spoke; normal practice keeps the role setting.
     const language = languageHint === 'en' || languageHint === 'zh' ? languageHint : (role.language === 'en' ? 'en' : 'zh')
-    const product = factsOf(store)
+    const transcript = transcriptOf(meeting.messages)
+    const product = factsFor(store, latestCustomerLine(meeting.messages) ?? instruction)
     if (!llm.available()) {
       const line =
         language === 'en'
@@ -234,7 +296,6 @@ export function createMeeting({ store, llm, log }) {
           : '不好意思，你能再说一遍吗？第一年我们大概要花多少钱？'
       return { role, text: line, fallback: true }
     }
-    const transcript = transcriptOf(meeting.messages)
     try {
       const raw = await llm.ask({
         system: buildCustomerSystem(role),

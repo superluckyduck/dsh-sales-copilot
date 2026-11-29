@@ -25,7 +25,13 @@ const MIN_LINE_LENGTH = 2
  * repeated "Let me confirm that..." lines in the bug report). A spoken reply
  * stays eligible for echo matching this long after we start saying it.
  */
-const ECHO_WINDOW_MS = 30000
+const ECHO_WINDOW_MS = 120000
+/**
+ * Extra grace after a reply finishes playing, covering the ASR latency of the
+ * final words reaching the caption stream. Captions seen in this window are
+ * the AI's own voice and must not start a new turn.
+ */
+const ECHO_TAIL_MS = 1200
 /** Minimum token-overlap ratio for treating a caption as the AI's own echo. */
 const ECHO_OVERLAP = 0.8
 /** Below this many tokens, overlap is not trustworthy; fall back to equality. */
@@ -86,7 +92,7 @@ function isRecentEcho(current, text) {
 
 export { isEcho, isRecentEcho }
 
-export function createVoiceRoom({ store, meetingRunner, llm, tts, log, captionsGet, captionsPost, speakText }) {
+export function createVoiceRoom({ store, meetingRunner, llm, tts, log, captionsGet, captionsPost, speakText, echoTailMs = ECHO_TAIL_MS }) {
   /** @type {{ meetingId: string, mode: string, speaker: string, language: string, since: number, deadline: number, seen: Set<number>, previous: object, busy: boolean, lastError: string|null, lastHeard: string, lastReply: string, replyLanguage: string, turns: number, recentlyEchoed: number, recentReplies: Array<{text: string, at: number}>, startedAt: string } | null} */
   let session = null
   let timer = null
@@ -138,6 +144,7 @@ export function createVoiceRoom({ store, meetingRunner, llm, tts, log, captionsG
     const previous = {
       source: snapshot?.settings?.source ?? 'speaker',
       sourceLanguage: snapshot?.settings?.sourceLanguage ?? 'auto',
+      targetLanguage: snapshot?.settings?.targetLanguage ?? 'zh',
       translate: snapshot?.settings?.translate ?? true,
     }
     // A pinned language makes SenseVoice far more accurate on short lines;
@@ -163,18 +170,26 @@ export function createVoiceRoom({ store, meetingRunner, llm, tts, log, captionsG
       replyLanguage: '',
       turns: 0,
       recentlyEchoed: 0,
+      speakingUntil: 0,
       recentReplies: [],
       startedAt: new Date().toISOString(),
     }
 
     try {
-      // Mic-only, pinned language, and NO machine translation: the local
-      // translate bridge was failing on every line, and the raw ASR text is
-      // what the roleplay needs anyway.
+      // Mic-only and a pinned source language (in auto mode let ASR decide).
+      // Translation stays ON: the user wants the caption panel to show a
+      // translation of what they say. The bundled free bridge handles it, and
+      // we restore the exact previous translate/targetLanguage on stop.
       await captionsPost({
         action: 'settings',
-        settings: { source: 'mic', sourceLanguage: asrLanguage, translate: false },
+        settings: { source: 'mic', sourceLanguage: asrLanguage },
       })
+      if (previous.translate) {
+        await captionsPost({
+          action: 'settings',
+          settings: { translate: true, targetLanguage: previous.targetLanguage },
+        })
+      }
       await captionsPost({ action: 'start' })
     } catch (failure) {
       const error = `开启麦克风失败：${failure?.message ?? failure}`
@@ -249,6 +264,18 @@ export function createVoiceRoom({ store, meetingRunner, llm, tts, log, captionsG
     current.seen.add(seq)
     const text = String(final.text).trim()
     current.lastHeard = text
+
+    // The mic hears the AI reply played through the speakers and ASR files it
+    // as another caption. Anything captured while the AI is speaking (or in the
+    // tail just after) is its own voice, not the user — drop it before it can
+    // become a bogus turn. This also catches cropped/partial echoes that the
+    // token matcher cannot recognise on its own.
+    if (Date.now() < (current.speakingUntil ?? 0)) {
+      current.recentlyEchoed += 1
+      current.lastError = null
+      log(`voice-room: ignored caption during AI speech seq=${seq} "${text.slice(0, 40)}"`)
+      return
+    }
     // The mic picks up the AI reply spoken through the speakers. Drop that echo
     // instead of answering ourselves again — otherwise the room loops forever.
     if (isRecentEcho(current, text)) {
@@ -308,14 +335,36 @@ export function createVoiceRoom({ store, meetingRunner, llm, tts, log, captionsG
     current.recentReplies.push({ text: turn.text, at: Date.now() })
     if (current.recentReplies.length > 8) current.recentReplies.shift()
     if (typeof speakText === 'function') {
-      // Speak the reply in the language it was actually written in.
+      // Speak the reply in the language it was actually written in. Await it:
+      // while it plays, the mic will hear our own voice, so we must not fetch a
+      // new caption or start another turn until playback has finished.
       const english = replyLang === 'en' || (replySpeaker === 'customer' && turn.role?.language === 'en')
       const voiceLang = english ? 'en' : 'zh'
-      void speakText(turn.text, voiceLang).catch((failure) => {
+      current.speakingUntil = Date.now() + 400
+      try {
+        await speakText(turn.text, voiceLang)
+      } catch (failure) {
         current.lastError = `朗读失败：${failure?.message ?? failure}`
-      })
+      } finally {
+        // A short guard after playback covers the ASR latency of the tail of
+        // the sentence, so a cropped echo is discarded instead of answered.
+        current.speakingUntil = Date.now() + echoTailMs
+      }
     }
     log(`voice-room: turn ${current.turns} heard="${text.slice(0, 40)}" replied="${turn.text.slice(0, 40)}"`)
+  }
+
+  /** Register speech produced outside the room (e.g. the panel's 朗读 button)
+   *  so the mic does not mistake its echo for the user's next turn. */
+  function noteSpoken(text, tailMs = echoTailMs) {
+    if (session === null) return false
+    const spoken = String(text ?? '').trim()
+    if (spoken !== '') {
+      session.recentReplies.push({ text: spoken, at: Date.now() })
+      if (session.recentReplies.length > 8) session.recentReplies.shift()
+    }
+    session.speakingUntil = Date.now() + tailMs
+    return true
   }
 
   async function stop({ silent = false } = {}) {
@@ -340,5 +389,5 @@ export function createVoiceRoom({ store, meetingRunner, llm, tts, log, captionsG
     return { ok: true, state: state() }
   }
 
-  return { start, stop, state }
+  return { start, stop, state, noteSpoken }
 }
