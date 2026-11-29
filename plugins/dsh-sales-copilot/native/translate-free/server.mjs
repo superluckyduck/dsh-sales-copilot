@@ -30,19 +30,21 @@ const PORT = Number(process.env.PORT ?? 8787)
 const HOST = process.env.HOST ?? '127.0.0.1'
 const MODEL = process.env.MODEL_NAME ?? 'free-google-microsoft'
 const LOG_FILE = process.env.LOG_FILE ?? join(dirname(fileURLToPath(import.meta.url)), 'server.log')
-const ORDER = (process.env.PROVIDER_ORDER ?? 'google,microsoft')
+const ORDER = (process.env.PROVIDER_ORDER ?? 'mymemory,google,microsoft')
   .split(',')
   .map((name) => name.trim().toLowerCase())
-  .filter((name) => name === 'google' || name === 'microsoft')
+  .filter((name) => name === 'mymemory' || name === 'google' || name === 'microsoft')
 
 /**
  * 面板里的「模型名」还能当开关用：
+ *   mymemory                → 只走 MyMemory（官方匿名 API）
  *   google-translate        → 只走谷歌
  *   microsoft-translator    → 只走微软（Bing）
  *   free-google-microsoft   → 按 PROVIDER_ORDER 顺序回退
  */
 function orderFor(modelName) {
   const name = String(modelName ?? '').toLowerCase()
+  if (/mymemory|记忆/.test(name) && !/google|microsoft|bing/.test(name)) return ['mymemory']
   const wantsGoogle = /google|谷歌/.test(name)
   const wantsMicrosoft = /microsoft|bing|微软/.test(name)
   if (wantsGoogle && !wantsMicrosoft) return ['google']
@@ -184,6 +186,7 @@ const server = http.createServer((req, res) => {
         object: 'list',
         data: [
           { id: MODEL, object: 'model', created: 0, owned_by: 'translate-free' },
+          { id: 'mymemory', object: 'model', created: 0, owned_by: 'translate-free' },
           { id: 'google-translate', object: 'model', created: 0, owned_by: 'translate-free' },
           { id: 'microsoft-translator', object: 'model', created: 0, owned_by: 'translate-free' },
         ],

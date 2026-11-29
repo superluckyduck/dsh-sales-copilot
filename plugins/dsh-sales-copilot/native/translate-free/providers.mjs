@@ -45,6 +45,39 @@ function withTimeout(ms) {
   return { signal: controller.signal, done: () => clearTimeout(timer) }
 }
 
+/* ---------------------------------------------------------- MyMemory（官方匿名 API） */
+
+/** MyMemory 语言代码：中文要带地区，英文直接用 en。 */
+function resolveMyMemory(target) {
+  const lang = resolveLanguage(target)
+  return lang.google === 'zh-TW' ? 'en|zh-TW' : lang.google === 'zh-CN' ? 'en|zh-CN' : `en|${lang.google}`
+}
+
+/**
+ * 官方公开查询接口，匿名每天 5000 字符（留邮箱 50000）。不需要 key。
+ * 最近 Google 网页端点超时、Bing ttranslatev3 返回空 body，MyMemory 成为默认首选。
+ */
+export async function translateMyMemory(text, target, { timeoutMs = 9000 } = {}) {
+  const pair = resolveMyMemory(target)
+  const url =
+    'https://api.mymemory.translated.net/get?q=' + encodeURIComponent(text) +
+    '&langpair=' + encodeURIComponent(pair)
+  const t = withTimeout(timeoutMs)
+  try {
+    const response = await fetch(url, { headers: { 'user-agent': UA }, signal: t.signal })
+    if (!response.ok) throw new Error(`mymemory http ${response.status}`)
+    const payload = await response.json()
+    if (String(payload?.responseStatus) !== '200') {
+      throw new Error(`mymemory status ${payload?.responseStatus ?? '?'}`)
+    }
+    const translated = String(payload?.responseData?.translatedText ?? '').trim()
+    if (translated === '') throw new Error('mymemory empty result')
+    return translated
+  } finally {
+    t.done()
+  }
+}
+
 /* ------------------------------------------------------------------ Google */
 
 export async function translateGoogle(text, target, { timeoutMs = 8000 } = {}) {
@@ -171,6 +204,7 @@ export async function translateBing(text, target, { timeoutMs = 10000 } = {}) {
 /* ------------------------------------------------------------------ router */
 
 const PROVIDERS = {
+  mymemory: { label: 'MyMemory', run: translateMyMemory },
   google: { label: 'Google Translate', run: translateGoogle },
   microsoft: { label: 'Microsoft Translator', run: translateBing },
 }
@@ -186,7 +220,7 @@ export function providerLabel(name) {
  * @param {{order?: string[], timeoutMs?: number}} options
  * @returns {Promise<{text: string, provider: string, ms: number}>}
  */
-export async function translate(text, target, { order = ['google', 'microsoft'], timeoutMs = 9000 } = {}) {
+export async function translate(text, target, { order = ['mymemory', 'google', 'microsoft'], timeoutMs = 9000 } = {}) {
   const failures = []
   const known = order.filter((name) => PROVIDERS[name] !== undefined)
   if (known.length === 0) throw new Error(`no known provider in order: ${order.join(',')}`)
