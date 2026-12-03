@@ -99,6 +99,24 @@ namespace DshAudio
         int GetNextPacketSize(out uint frameCount);
     }
 
+    [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IAudioEndpointVolume
+    {
+        int RegisterControlChangeNotify(IntPtr notify);
+        int UnregisterControlChangeNotify(IntPtr notify);
+        int GetChannelCount(out uint count);
+        int SetMasterVolumeLevel(float level, IntPtr context);
+        int SetMasterVolumeLevelScalar(float level, IntPtr context);
+        int GetMasterVolumeLevel(out float level);
+        int GetMasterVolumeLevelScalar(out float level);
+        int SetChannelVolumeLevel(uint channel, float level, IntPtr context);
+        int SetChannelVolumeLevelScalar(uint channel, float level, IntPtr context);
+        int GetChannelVolumeLevel(uint channel, out float level);
+        int GetChannelVolumeLevelScalar(uint channel, out float level);
+        int SetMute(int mute, IntPtr context);
+        int GetMute(out int mute);
+    }
+
     [StructLayout(LayoutKind.Sequential, Pack = 2)]
     internal struct WAVEFORMATEX
     {
@@ -225,13 +243,19 @@ namespace DshAudio
             try { Client.Stop(); } catch { }
         }
 
-        /// <summary>Pull every queued packet, downmix to mono and resample to the target rate.</summary>
-        public void Pump(List<float> output, int targetRate)
+        /// <summary>
+        /// Pull every queued packet, downmix to mono and resample to the target rate.
+        /// Returns false when the endpoint went away (device switch, unplug, sleep,
+        /// or another app taking it): the caller has to re-open the endpoint, or the
+        /// rest of the meeting is captured as silence.
+        /// </summary>
+        public bool Pump(List<float> output, int targetRate)
         {
             while (true)
             {
                 uint next;
-                if (Capture.GetNextPacketSize(out next) != 0 || next == 0) return;
+                if (Capture.GetNextPacketSize(out next) != 0) return false;
+                if (next == 0) return true;
 
                 while (next > 0)
                 {
@@ -240,11 +264,8 @@ namespace DshAudio
                     uint flags;
                     long devicePosition, qpcPosition;
                     int hr = Capture.GetBuffer(out data, out frames, out flags, out devicePosition, out qpcPosition);
-                    if (hr != 0 || frames == 0)
-                    {
-                        if (hr == 0) Capture.ReleaseBuffer(frames);
-                        return;
-                    }
+                    if (hr != 0) return false;
+                    if (frames == 0) return true;
 
                     bool silent = (flags & 0x2) != 0;
                     if (!silent)
@@ -270,8 +291,34 @@ namespace DshAudio
                     }
 
                     Capture.ReleaseBuffer(frames);
-                    if (Capture.GetNextPacketSize(out next) != 0) return;
+                    if (Capture.GetNextPacketSize(out next) != 0) return false;
                 }
+            }
+        }
+
+        /// <summary>
+        /// True when the default render endpoint is muted. WASAPI loopback captures
+        /// the stream after the mute, so a muted speaker produces perfect silence and
+        /// the only visible symptom is captions that stop arriving.
+        /// </summary>
+        public static bool QuerySpeakerMuted()
+        {
+            try
+            {
+                var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumerator());
+                IMMDevice device;
+                if (enumerator.GetDefaultAudioEndpoint(EDataFlow.Render, ERole.Multimedia, out device) != 0) return false;
+                object raw;
+                Guid iidVolume = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A");
+                if (device.Activate(ref iidVolume, CLSCTX.ALL, IntPtr.Zero, out raw) != 0) return false;
+                var volume = (IAudioEndpointVolume)raw;
+                int muted;
+                if (volume.GetMute(out muted) != 0) return false;
+                return muted != 0;
+            }
+            catch
+            {
+                return false;
             }
         }
 
@@ -657,13 +704,57 @@ namespace DshAudio
                 string stopFlag = Path.Combine(outDir, "stop.flag");
                 bool debug = Environment.GetEnvironmentVariable("LC_CAPTURE_DEBUG") == "1";
                 long lastDebug = 0;
+                // Telemetry for the host: without it the plugin cannot tell "the room
+                // is quiet" from "the endpoint is muted or gone", and the overlay has
+                // no way to warn instead of looking live while nothing arrives.
+                long lastLevel = Environment.TickCount;
+                long lastLoud = Environment.TickCount;
+                long lastMuteCheck = 0;
+                long nextSpeakerTry = 0;
+                long nextMicTry = 0;
+                bool speakerMuted = false;
 
                 while (!File.Exists(stopFlag))
                 {
                     speakerBuffer.Clear();
                     micBuffer.Clear();
-                    if (speaker != null) speaker.Pump(speakerBuffer, sampleRate);
-                    if (mic != null) mic.Pump(micBuffer, sampleRate);
+                    bool speakerOk = speaker == null || speaker.Pump(speakerBuffer, sampleRate);
+                    bool micOk = mic == null || mic.Pump(micBuffer, sampleRate);
+
+                    // A default-device change (headphones plugged in, the meeting app
+                    // switching endpoint, sleep/resume) invalidates the stream. Re-open
+                    // it instead of capturing silence for the rest of the meeting.
+                    if (!speakerOk && Environment.TickCount >= nextSpeakerTry)
+                    {
+                        nextSpeakerTry = Environment.TickCount + 2000;
+                        speaker = Rebind(true, speaker, sampleRate, streams);
+                    }
+                    if (!micOk && Environment.TickCount >= nextMicTry)
+                    {
+                        nextMicTry = Environment.TickCount + 2000;
+                        mic = Rebind(false, mic, sampleRate, streams);
+                    }
+
+                    int now = Environment.TickCount;
+                    if (now - lastLevel >= 1000)
+                    {
+                        lastLevel = now;
+                        float speakerPeak = PeakOf(speakerBuffer);
+                        float micPeak = PeakOf(micBuffer);
+                        if (speakerPeak > 0.002f || micPeak > 0.002f) lastLoud = now;
+                        if (now - lastMuteCheck >= 5000)
+                        {
+                            lastMuteCheck = now;
+                            speakerMuted = wantSpeaker && speaker != null && CaptureStream.QuerySpeakerMuted();
+                        }
+                        Console.WriteLine("{\"type\":\"level\",\"speaker\":" + Fixed(speakerPeak) +
+                            ",\"mic\":" + Fixed(micPeak) +
+                            ",\"speakerAlive\":" + (speaker != null ? "true" : "false") +
+                            ",\"micAlive\":" + (mic != null ? "true" : "false") +
+                            ",\"speakerMuted\":" + (speakerMuted ? "true" : "false") +
+                            ",\"silentSeconds\":" + ((now - lastLoud) / 1000) + "}");
+                        Console.Out.Flush();
+                    }
 
                     int count = Math.Max(speakerBuffer.Count, micBuffer.Count);
                     if (count == 0) { Thread.Sleep(20); continue; }
@@ -699,6 +790,47 @@ namespace DshAudio
             {
                 foreach (var s in streams) s.Stop();
             }
+        }
+
+        /// <summary>Re-open one endpoint after it was invalidated, keeping the take alive.</summary>
+        static CaptureStream Rebind(bool loopback, CaptureStream current, int targetRate, List<CaptureStream> streams)
+        {
+            string name = loopback ? "speaker" : "mic";
+            if (current != null) { try { current.Stop(); } catch { } }
+            streams.RemoveAll(delegate(CaptureStream s) { return s != null && s.Name == name; });
+            try
+            {
+                CaptureStream fresh = CaptureStream.Open(loopback, targetRate);
+                fresh.Start();
+                streams.Add(fresh);
+                Console.WriteLine("{\"type\":\"rebind\",\"stream\":\"" + name + "\",\"ok\":true}");
+                Console.Out.Flush();
+                return fresh;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("{\"type\":\"rebind\",\"stream\":\"" + name + "\",\"ok\":false,\"error\":\"" +
+                    Escape(ex.Message) + "\"}");
+                Console.Out.Flush();
+                return null;
+            }
+        }
+
+        static float PeakOf(List<float> buffer)
+        {
+            float peak = 0f;
+            for (int i = 0; i < buffer.Count; i++)
+            {
+                float value = buffer[i];
+                if (value < 0f) value = -value;
+                if (value > peak) peak = value;
+            }
+            return peak;
+        }
+
+        static string Fixed(float value)
+        {
+            return value.ToString("0.0000", System.Globalization.CultureInfo.InvariantCulture);
         }
 
         static string Escape(string value)

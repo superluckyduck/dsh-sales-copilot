@@ -1,0 +1,1035 @@
+diff --git a/client.js b/client.js
+index f5af53a..0b69806 100644
+--- a/client.js
++++ b/client.js
+@@ -721,9 +721,19 @@ window.__ModuleLoader__.load({
+       const liveListRef = useRef(null)
+       const pipRef = useRef(null)
+       // "Follow the newest line" is a per-list sticky decision: it stays on until
+-      // the reader scrolls up, and any content change re-pins the view.
++      // the reader deliberately scrolls up, and any content change re-pins the view.
+       const listPinnedRef = useRef(true)
+       const livePinnedRef = useRef(true)
++      // A scroll event on its own must never stop the follow. A hidden panel, a
++      // re-laid-out row or a late translation fires scroll events whose metrics
++      // read "not at the bottom" without any reader input; treating those as a
++      // pause froze the transcript at its oldest line for the rest of a meeting
++      // (and a locked box had no way back, because the badge was hidden too).
++      // Only these timestamps may pause the follow.
++      const userScrollAtRef = useRef({ list: 0, live: 0, lyric: 0 })
++      // A pause lasts until the reader goes back to the bottom; it is never
++      // inferred from a scroll event after the gesture is over.
++      const userPausedRef = useRef({ list: false, live: false, lyric: false })
+ 
+       // Keep the transcript pinned to the newest line; a new poll, a late
+       // translation or a taller row all count as "something changed".
+@@ -1070,31 +1080,48 @@ window.__ModuleLoader__.load({
+         })
+       }
+ 
+-      /** Follow the newest line unless the reader scrolled up inside the box. */
+-      const onLyricScroll = () => {
+-        const body = lyricBodyRef.current
+-        if (body === null) return
+-        const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 24
+-        pinnedRef.current = atBottom
+-        setPinned(atBottom)
++      /**
++       * One rule for every transcript list: follow the newest line, and pause only
++       * while the reader is deliberately reading history. A pause is sticky until
++       * the reader returns to the bottom, so nothing can leave a live transcript
++       * frozen: a scroll event that no gesture produced always snaps back.
++       */
++      const applyFollow = (node, key, pinnedRef, setPinned) => {
++        if (node === null) return
++        const atBottom = node.scrollHeight - node.scrollTop - node.clientHeight < 24
++        if (atBottom) {
++          userPausedRef.current[key] = false
++          if (!pinnedRef.current) {
++            pinnedRef.current = true
++            if (setPinned !== null) setPinned(true)
++          }
++          return
++        }
++        const gesture = Date.now() - userScrollAtRef.current[key] < 1500
++        if (gesture) userPausedRef.current[key] = true
++        const paused = userPausedRef.current[key] === true
++        if (!paused) node.scrollTop = node.scrollHeight
++        if (pinnedRef.current !== !paused) {
++          pinnedRef.current = !paused
++          if (setPinned !== null) setPinned(!paused)
++        }
+       }
+ 
++      /** Record a deliberate reader gesture; only these may pause the follow. */
++      const markUserScroll = (key) => () => { userScrollAtRef.current[key] = Date.now() }
++
++      /** Follow the newest line unless the reader scrolled up inside the box. */
++      const onLyricScroll = () => applyFollow(lyricBodyRef.current, 'lyric', pinnedRef, setPinned)
++
+       /** Same rule for the panel list and the detached window. */
+-      const onListScroll = () => {
+-        const list = listRef.current
+-        if (list === null) return
+-        listPinnedRef.current = list.scrollHeight - list.scrollTop - list.clientHeight < 24
+-      }
++      const onListScroll = () => applyFollow(listRef.current, 'list', listPinnedRef, null)
+ 
+-      const onLiveScroll = () => {
+-        const list = liveListRef.current
+-        if (list === null) return
+-        livePinnedRef.current = list.scrollHeight - list.scrollTop - list.clientHeight < 24
+-      }
++      const onLiveScroll = () => applyFollow(liveListRef.current, 'live', livePinnedRef, null)
+ 
+       const scrollToLatest = () => {
+         const body = lyricBodyRef.current
+         if (body === null) return
++        userPausedRef.current.lyric = false
+         pinnedRef.current = true
+         setPinned(true)
+         body.scrollTop = body.scrollHeight
+@@ -1330,10 +1357,20 @@ window.__ModuleLoader__.load({
+       }, [])
+ 
+       // Keep the viewport pinned to the newest line while the reader stays at the bottom.
++      // Two frames: the first pass scrolls the text that is already laid out, the
++      // second catches rows that only reach their final height after wrapping.
+       useEffect(() => {
+         const body = lyricBodyRef.current
+-        if (body === null || !pinnedRef.current) return
++        if (body === null || !pinnedRef.current) return undefined
+         body.scrollTop = body.scrollHeight
++        let second = 0
++        const first = requestAnimationFrame(() => {
++          second = requestAnimationFrame(() => {
++            const node = lyricBodyRef.current
++            if (node !== null && pinnedRef.current) node.scrollTop = node.scrollHeight
++          })
++        })
++        return () => { cancelAnimationFrame(first); cancelAnimationFrame(second) }
+       }, [entries])
+ 
+       return h('div', { className: 'mc-root' }, [
+@@ -1351,12 +1388,12 @@ window.__ModuleLoader__.load({
+           onPointerMove: lyricLocked ? undefined : moveDrag,
+           onPointerUp: lyricLocked ? undefined : endDrag,
+         }, [
+-          !lyricLocked && !pinned
+-            ? h('button', {
++          pinned
++            ? null
++            : h('button', {
+                 className: 'mc-lyric-badge', key: 'history', type: 'button',
+                 onClick: scrollToLatest, title: t('backToLive'),
+-              }, `↓ ${t('backToLive')}`)
+-            : null,
++              }, `↓ ${t('backToLive')}`),
+           lyricLocked ? null : h('div', { className: 'mc-lyric-tools', key: 'tools' }, [
+             h('button', {
+               className: 'mc-lyric-tool', key: 'font-down', type: 'button',
+@@ -1402,6 +1439,7 @@ window.__ModuleLoader__.load({
+           h('div', {
+             className: 'mc-lyric-body', key: 'body',
+             ref: lyricBodyRef, onScroll: onLyricScroll,
++            onWheel: markUserScroll('lyric'), onTouchMove: markUserScroll('lyric'),
+           },
+             entries.length === 0
+               ? h('div', { className: 'mc-line mc-line-source', key: 'listening' },
+@@ -1450,7 +1488,7 @@ window.__ModuleLoader__.load({
+               onClick: () => setLiveOpen(false), 'aria-label': t('close'), title: t('close'),
+             }, '×'),
+           ]),
+-          h('div', { className: 'mc-records-list', key: 'list', ref: liveListRef, onScroll: onLiveScroll },
++          h('div', { className: 'mc-records-list', key: 'list', ref: liveListRef, onScroll: onLiveScroll, onWheel: markUserScroll('live') },
+             entries.length === 0
+               ? h('div', { className: 'mc-empty', key: 'empty' }, running ? t('listening') : t('emptyTranscript'))
+               : entries.slice(-200).map((entry) => h('div', { className: 'mc-record', key: entry.seq }, [
+@@ -1754,7 +1792,7 @@ window.__ModuleLoader__.load({
+                     ? h('div', { className: 'mc-empty', key: 'detached' }, t('transcriptDetached'))
+                     : entries.length === 0
+                     ? h('div', { className: 'mc-empty', key: 'empty' }, running ? t('listening') : t('emptyTranscript'))
+-                    : h('div', { className: 'mc-list', key: 'list', ref: listRef, onScroll: onListScroll }, entries.slice(-40).map((entry) =>
++                    : h('div', { className: 'mc-list', key: 'list', ref: listRef, onScroll: onListScroll, onWheel: markUserScroll('list') }, entries.slice(-40).map((entry) =>
+                       h('div', {
+                         className: `mc-tr-row${entry.live ? ' mc-tr-live' : ''}`, key: entry.seq,
+                       }, [
+diff --git a/lib/controller.js b/lib/controller.js
+index c627194..2408ba6 100644
+--- a/lib/controller.js
++++ b/lib/controller.js
+@@ -143,6 +143,29 @@ export class MeetingController {
+     this.translationError = null
+     this.warnings = []
+     this.noAudioTimer = null
++    // Live audio telemetry from the capture helper (once a second). It is what
++    // tells "the room is quiet" apart from "the output is muted / the device is
++    // gone", and it is what lets the overlay warn instead of looking live while
++    // nothing new arrives.
++    this.audio = {
++      speakerLevel: 0,
++      micLevel: 0,
++      speakerAlive: true,
++      micAlive: true,
++      speakerMuted: false,
++      silentSeconds: 0,
++      rebinds: 0,
++      at: 0,
++    }
++    // Wall-clock of the last audible second per source; the hint logic needs them
++    // separately because a live microphone can mask a dead output.
++    this.loud = { speaker: 0, mic: 0 }
++    // Wall-clock of the last caption that reached the screen, either a draft or a
++    // finished line. Audio can be perfectly loud while the recogniser has stopped
++    // producing text; without this the box looks alive and simply never moves.
++    this.lastEntryAt = 0
++    this.audioTimer = null
++    this.warnedAudio = new Set()
+     this.minutes = { generating: false, text: '', path: null, generatedAt: null, error: null }
+     this.minutesPromise = null
+     this.disposed = false
+@@ -369,6 +392,7 @@ export class MeetingController {
+       entries,
+       recent,
+       totalEntries: this.entries.length,
++      audio: this.audioSummary(),
+       translationError: this.translationError,
+       warnings: this.warnings.slice(-5),
+       setup: this.setupNotice(),
+@@ -591,21 +615,179 @@ export class MeetingController {
+   }
+ 
+   /**
+-   * A first-run safety net: if the capture is running but nothing audible has
+-   * been recognised after a while, the most common cause is a wrong audio
+-   * source, a muted system, or a missing microphone permission. A gentle
+-   * warning in the panel points there instead of leaving a silent, empty box.
++   * One audio summary for every surface (panel, desktop overlay, in-app box): how
++   * loud each source is, whether the output is muted or gone, how long nothing has
++   * been heard, and one short sentence worth showing. A null hint means audio is
++   * flowing and no warning belongs on screen.
++   */
++  audioSummary() {
++    const audio = this.audio
++    const running = this.status === 'running'
++    const now = Date.now()
++    const age = audio.at === 0 ? 0 : Math.max(0, Math.floor((now - audio.at) / 1000))
++    // Level lines arrive once a second. Each source is judged on its own clock:
++    // a live microphone hears the room, so a single "is anything loud" test never
++    // notices that every word of the meeting (the output) is gone.
++    const speakerSilentFor = running
++      ? (this.loud.speaker === 0 ? audio.silentSeconds : Math.floor((now - this.loud.speaker) / 1000)) + Math.min(age, 5)
++      : 0
++    const micSilentFor = running
++      ? (this.loud.mic === 0 ? audio.silentSeconds : Math.floor((now - this.loud.mic) / 1000)) + Math.min(age, 5)
++      : 0
++    const source = this.settings.source
++    const wanted = []
++    if (source !== 'mic') wanted.push(speakerSilentFor)
++    if (source !== 'speaker') wanted.push(micSilentFor)
++    const silentFor = wanted.length === 0 ? 0 : Math.min(...wanted)
++    // Loud audio with no new caption is its own failure: the box stays put while
++    // the meeting goes on, which is exactly what "it never scrolls" looks like.
++    const entryIdleSeconds = running && this.lastEntryAt > 0
++      ? Math.max(0, Math.floor((now - this.lastEntryAt) / 1000))
++      : 0
++    const summary = {
++      speakerLevel: audio.speakerLevel,
++      micLevel: audio.micLevel,
++      speakerAlive: audio.speakerAlive,
++      micAlive: audio.micAlive,
++      speakerMuted: audio.speakerMuted,
++      rebinds: audio.rebinds,
++      silentFor,
++      speakerSilentFor,
++      micSilentFor,
++      entryIdleSeconds,
++      canUnmute: running && source !== 'mic' && audio.speakerMuted,
++      hint: null,
++    }
++    summary.hint = running ? this.audioHint(summary) : null
++    return summary
++  }
++
++  /**
++   * The one sentence worth showing when the meeting audio is not reaching the
++   * recogniser. Each branch names the actual cause, because "no sound detected"
++   * alone leaves the user hunting through Windows settings in the middle of a call.
++   */
++  audioHint(summary) {
++    const audio = this.audio
++    const source = this.settings.source
++    // A muted output is invisible to any loudness test: the microphone still hears
++    // the room while every word from the meeting is lost. Check it first.
++    if (source !== 'mic' && audio.speakerMuted) {
++      return '系统输出已静音，字幕收不到会议声音：点这里取消静音'
++    }
++    if (source !== 'mic' && !audio.speakerAlive) {
++      return '系统声音设备已断开，正在自动重连…'
++    }
++    if (source === 'mic' && !audio.micAlive) {
++      return '麦克风已断开：检查输入设备后会自动重连'
++    }
++    const speakerFor = summary.speakerSilentFor
++    const micFor = summary.micSilentFor
++    // Loud audio but no new caption: the recogniser stopped, the transcript is
++    // frozen rather than the room being quiet. Say so before blaming the volume.
++    if (summary.entryIdleSeconds >= 60 && summary.silentFor < 15) {
++      return '已经 ' + summary.entryIdleSeconds + ' 秒没有新字幕：声音还在，识别可能卡住了，建议重新开始'
++    }
++    if (source === 'both' && speakerFor >= 20 && micFor < 20) {
++      return '只听到麦克风：会议声音可能走了耳机或其他播放设备'
++    }
++    if (source === 'mic' && micFor >= 20) {
++      return '麦克风没有声音：检查输入设备与麦克风权限'
++    }
++    if (source === 'speaker' && speakerFor >= 20) {
++      return '已经 ' + speakerFor + ' 秒没有声音：检查播放设备与音量'
++    }
++    if (source === 'both' && Math.max(speakerFor, micFor) >= 25) {
++      return '已经 ' + Math.max(speakerFor, micFor) + ' 秒没有声音：检查播放设备、音量或「音频来源」'
++    }
++    return null
++  }
++
++  /**
++   * One click out of the most common silent meeting: the default output endpoint
++   * is muted, and loopback captures the stream after the mute, so nothing reaches
++   * the recogniser while the room sounds perfectly normal. The overlay and the
++   * panel offer this instead of sending the user into the Windows volume mixer in
++   * the middle of a call.
++   */
++  unmuteSpeaker() {
++    if (process.platform !== 'win32') return Promise.resolve({ ok: false, error: '仅 Windows 支持一键取消静音' })
++    if (this.packageDir === null) return Promise.resolve({ ok: false, error: '找不到插件目录' })
++    const script = join(this.packageDir, 'native', 'unmute.ps1')
++    if (!existsSync(script)) return Promise.resolve({ ok: false, error: '缺少 native/unmute.ps1' })
++    const systemRoot = process.env.SystemRoot || 'C:\\Windows'
++    const powershell = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
++    return new Promise((resolve) => {
++      let out = ''
++      let child
++      try {
++        child = spawn(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script], { windowsHide: true })
++      } catch (error) {
++        resolve({ ok: false, error: error.message })
++        return
++      }
++      child.stdout.setEncoding('utf8')
++      child.stdout.on('data', (chunk) => { out += chunk })
++      child.stderr.setEncoding('utf8')
++      child.stderr.on('data', (chunk) => { this.log(`unmute: ${String(chunk).trim()}`) })
++      const finish = (result) => {
++        // The mute warning is done with the moment the endpoint is unmuted; the
++        // next level line either clears the hint or reports the real reason.
++        this.warnings = this.warnings.filter((message) => !message.includes('静音'))
++        this.warnedAudio.clear()
++        if (result.ok !== true) {
++          this.warnings.push(result.error === undefined ? '取消静音失败' : `取消静音失败：${result.error}`)
++          if (this.warnings.length > 5) this.warnings.shift()
++        }
++        this.bump()
++        resolve(result)
++      }
++      child.on('error', (error) => finish({ ok: false, error: error.message }))
++      child.on('exit', () => {
++        const match = /\{[^]*\}/.exec(out.trim())
++        if (match === null) { finish({ ok: false, error: '取消静音失败' }); return }
++        try {
++          finish(JSON.parse(match[0]))
++        } catch {
++          finish({ ok: false, error: '取消静音失败' })
++        }
++      })
++    })
++  }
++
++  /**
++   * A safety net for the whole session, not only its first seconds: a muted
++   * output or a switched device an hour into a meeting used to be completely
++   * silent. Each distinct hint is reported once; when audio comes back the set is
++   * cleared, so a later outage speaks again.
+    */
+   armNoAudioHint() {
+-    if (this.noAudioTimer !== null) clearTimeout(this.noAudioTimer)
+-    this.noAudioTimer = setTimeout(() => {
+-      this.noAudioTimer = null
+-      if (this.status === 'running' && this.segments === 0 && !this.disposed) {
+-        this.warnings.push('还没检测到声音。请检查系统音量、麦克风权限，或换个「音频来源」。')
++    if (this.noAudioTimer !== null) clearInterval(this.noAudioTimer)
++    this.warnedAudio = new Set()
++    const startedAt = Date.now()
++    this.noAudioTimer = setInterval(() => {
++      if (this.status !== 'running' || this.disposed) return
++      const summary = this.audioSummary()
++      const hint = summary.hint
++      if (hint !== null) {
++        if (this.warnedAudio.has(hint)) return
++        this.warnedAudio.add(hint)
++        this.warnings.push(hint)
++        if (this.warnings.length > 5) this.warnings.shift()
++        this.bump()
++        return
++      }
++      if (summary.silentFor < 5) this.warnedAudio.clear()
++      // Hosts without audio telemetry (macOS today) still get the first-run hint.
++      if (this.audio.at === 0 && this.segments === 0 && Date.now() - startedAt > 20000) {
++        const plain = '还没检测到声音。请检查系统音量、麦克风权限，或换个「音频来源」。'
++        if (this.warnedAudio.has(plain)) return
++        this.warnedAudio.add(plain)
++        this.warnings.push(plain)
+         if (this.warnings.length > 5) this.warnings.shift()
+         this.bump()
+       }
+-    }, 20000)
++    }, 5000)
+   }
+ 
+   openSession() {
+@@ -628,6 +810,21 @@ export class MeetingController {
+     this.takeId = 0
+     this.translationError = null
+     this.warnings = []
++    // A new session starts from a clean audio picture, so a stale "muted" flag
++    // from the previous meeting can never colour the new one.
++    this.audio = {
++      speakerLevel: 0,
++      micLevel: 0,
++      speakerAlive: true,
++      micAlive: true,
++      speakerMuted: false,
++      silentSeconds: 0,
++      rebinds: 0,
++      at: 0,
++    }
++    this.loud = { speaker: 0, mic: 0 }
++    this.lastEntryAt = 0
++    this.warnedAudio = new Set()
+     this.minutes = { generating: false, text: '', path: null, generatedAt: null, error: null }
+     writeFileSync(join(directory, 'meta.json'), JSON.stringify({
+       id,
+@@ -692,6 +889,38 @@ export class MeetingController {
+         if (this.warnings.length > 5) this.warnings.shift()
+         this.bump()
+       },
++      onLevel: (level) => {
++        if (this.disposed) return
++        // Deliberately no bump(): the overlay polls the state four times a second
++        // and the panel re-renders on every caption, so a level line only updates
++        // the snapshot the next poll reads.
++        this.audio = {
++          speakerLevel: level.speaker,
++          micLevel: level.mic,
++          speakerAlive: level.speakerAlive,
++          micAlive: level.micAlive,
++          speakerMuted: level.speakerMuted,
++          silentSeconds: level.silentSeconds,
++          rebinds: this.audio.rebinds,
++          at: Date.now(),
++        }
++        const now = this.audio.at
++        if (level.speaker > 0.004) this.loud.speaker = now
++        if (level.mic > 0.004) this.loud.mic = now
++      },
++      onRebind: (rebind) => {
++        this.audio.rebinds += 1
++        if (rebind.ok) return
++        // A failed re-open is worth a warning: audio stays gone until the device
++        // comes back or the user starts again.
++        const message = rebind.stream === 'mic'
++          ? '麦克风设备切换后无法重新连接：检查设备后会自动重试。'
++          : '系统声音设备切换后无法重新连接：检查播放设备后会自动重试。'
++        if (this.warnings.includes(message)) return
++        this.warnings.push(message)
++        if (this.warnings.length > 5) this.warnings.shift()
++        this.bump()
++      },
+     })
+     if (signal.aborted) await this.stopCapture()
+   }
+@@ -861,6 +1090,7 @@ export class MeetingController {
+       }
+       this.entries.push(this.draftEntry)
+       if (this.entries.length > MAX_ENTRIES) this.entries.splice(0, this.entries.length - MAX_ENTRIES)
++      this.lastEntryAt = Date.now()
+     } else {
+       if (this.draftEntry.text === text) { this.draftEntry.endMs = endMs; this.bump(); return }
+       this.draftEntry.text = text
+@@ -1015,6 +1245,7 @@ export class MeetingController {
+     }
+     this.entries.push(entry)
+     if (this.entries.length > MAX_ENTRIES) this.entries.splice(0, this.entries.length - MAX_ENTRIES)
++    this.lastEntryAt = Date.now()
+     if (Number.isFinite(segment.index)) this.takeId = segment.index
+     this.appendRecord({
+       type: 'segment',
+@@ -1417,6 +1648,7 @@ export class MeetingController {
+   clear() {
+     this.entries = []
+     this.segments = 0
++    this.lastEntryAt = 0
+     this.translationError = null
+     this.warnings = []
+     this.minutes = { generating: false, text: '', path: null, generatedAt: null, error: null }
+diff --git a/lib/capture.js b/lib/capture.js
+index 3bc98c1..efe8463 100644
+--- a/lib/capture.js
++++ b/lib/capture.js
+@@ -37,6 +37,8 @@ export function startCapture(options) {
+     onDraft = () => {},
+     onStatus = () => {},
+     onWarning = () => {},
++    onLevel = () => {},
++    onRebind = () => {},
+     log = () => {},
+   } = options
+ 
+@@ -64,6 +66,8 @@ export function startCapture(options) {
+       onDraft,
+       onStatus,
+       onWarning,
++      onLevel,
++      onRebind,
+       exitedNote: '采集进程提前退出，请检查屏幕录制/麦克风权限（系统设置 → 隐私与安全性）。',
+     })
+   }
+@@ -95,6 +99,8 @@ export function startCapture(options) {
+     onDraft,
+     onStatus,
+     onWarning,
++    onLevel,
++    onRebind,
+     exitedNote: '采集进程提前退出，请检查系统声音设备与麦克风权限。',
+   })
+ }
+@@ -113,6 +119,8 @@ function startProcess({
+   onDraft,
+   onStatus,
+   onWarning,
++  onLevel = () => {},
++  onRebind = () => {},
+   exitedNote,
+ }) {
+   mkdirSync(outDir, { recursive: true })
+@@ -163,6 +171,21 @@ function startProcess({
+         emit(message.file, message.reason, message.index)
+       } else if (message.type === 'draft') {
+         onDraft({ file: join(outDir, message.file), seconds: message.seconds, index: message.index })
++      } else if (message.type === 'level') {
++        // Once a second: how loud each source is, whether it is still alive and
++        // whether the system output is muted. The panel and the overlay use this to
++        // explain a frozen transcript instead of showing a silent, live-looking box.
++        onLevel({
++          speaker: Number(message.speaker) || 0,
++          mic: Number(message.mic) || 0,
++          speakerAlive: message.speakerAlive === true,
++          micAlive: message.micAlive === true,
++          speakerMuted: message.speakerMuted === true,
++          silentSeconds: Number(message.silentSeconds) || 0,
++        })
++      } else if (message.type === 'rebind') {
++        log(`capture: rebind ${message.stream} ok=${message.ok === true}`)
++        onRebind({ stream: message.stream === 'mic' ? 'mic' : 'speaker', ok: message.ok === true, error: message.error })
+       } else if (message.type === 'warning') {
+         log(`capture warning: ${message.warning}`)
+         onWarning(message.warning)
+diff --git a/lib/api.js b/lib/api.js
+index a04ff77..673bd25 100644
+--- a/lib/api.js
++++ b/lib/api.js
+@@ -145,6 +145,9 @@ export function registerApi({ ctx, controller, overlay, log }) {
+           case 'install_clt':
+             result = controller.startCLTInstall()
+             break
++          case 'unmute':
++            result = await controller.unmuteSpeaker()
++            break
+           case 'clear':
+             controller.clear()
+             result = { ok: true }
+diff --git a/native/capture.ps1 b/native/capture.ps1
+index 7dc831f..7dc2366 100644
+--- a/native/capture.ps1
++++ b/native/capture.ps1
+@@ -99,6 +99,24 @@ namespace DshAudio
+         int GetNextPacketSize(out uint frameCount);
+     }
+ 
++    [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
++    internal interface IAudioEndpointVolume
++    {
++        int RegisterControlChangeNotify(IntPtr notify);
++        int UnregisterControlChangeNotify(IntPtr notify);
++        int GetChannelCount(out uint count);
++        int SetMasterVolumeLevel(float level, IntPtr context);
++        int SetMasterVolumeLevelScalar(float level, IntPtr context);
++        int GetMasterVolumeLevel(out float level);
++        int GetMasterVolumeLevelScalar(out float level);
++        int SetChannelVolumeLevel(uint channel, float level, IntPtr context);
++        int SetChannelVolumeLevelScalar(uint channel, float level, IntPtr context);
++        int GetChannelVolumeLevel(uint channel, out float level);
++        int GetChannelVolumeLevelScalar(uint channel, out float level);
++        int SetMute(int mute, IntPtr context);
++        int GetMute(out int mute);
++    }
++
+     [StructLayout(LayoutKind.Sequential, Pack = 2)]
+     internal struct WAVEFORMATEX
+     {
+@@ -225,13 +243,19 @@ namespace DshAudio
+             try { Client.Stop(); } catch { }
+         }
+ 
+-        /// <summary>Pull every queued packet, downmix to mono and resample to the target rate.</summary>
+-        public void Pump(List<float> output, int targetRate)
++        /// <summary>
++        /// Pull every queued packet, downmix to mono and resample to the target rate.
++        /// Returns false when the endpoint went away (device switch, unplug, sleep,
++        /// or another app taking it): the caller has to re-open the endpoint, or the
++        /// rest of the meeting is captured as silence.
++        /// </summary>
++        public bool Pump(List<float> output, int targetRate)
+         {
+             while (true)
+             {
+                 uint next;
+-                if (Capture.GetNextPacketSize(out next) != 0 || next == 0) return;
++                if (Capture.GetNextPacketSize(out next) != 0) return false;
++                if (next == 0) return true;
+ 
+                 while (next > 0)
+                 {
+@@ -240,11 +264,8 @@ namespace DshAudio
+                     uint flags;
+                     long devicePosition, qpcPosition;
+                     int hr = Capture.GetBuffer(out data, out frames, out flags, out devicePosition, out qpcPosition);
+-                    if (hr != 0 || frames == 0)
+-                    {
+-                        if (hr == 0) Capture.ReleaseBuffer(frames);
+-                        return;
+-                    }
++                    if (hr != 0) return false;
++                    if (frames == 0) return true;
+ 
+                     bool silent = (flags & 0x2) != 0;
+                     if (!silent)
+@@ -270,11 +291,37 @@ namespace DshAudio
+                     }
+ 
+                     Capture.ReleaseBuffer(frames);
+-                    if (Capture.GetNextPacketSize(out next) != 0) return;
++                    if (Capture.GetNextPacketSize(out next) != 0) return false;
+                 }
+             }
+         }
+ 
++        /// <summary>
++        /// True when the default render endpoint is muted. WASAPI loopback captures
++        /// the stream after the mute, so a muted speaker produces perfect silence and
++        /// the only visible symptom is captions that stop arriving.
++        /// </summary>
++        public static bool QuerySpeakerMuted()
++        {
++            try
++            {
++                var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumerator());
++                IMMDevice device;
++                if (enumerator.GetDefaultAudioEndpoint(EDataFlow.Render, ERole.Multimedia, out device) != 0) return false;
++                object raw;
++                Guid iidVolume = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A");
++                if (device.Activate(ref iidVolume, CLSCTX.ALL, IntPtr.Zero, out raw) != 0) return false;
++                var volume = (IAudioEndpointVolume)raw;
++                int muted;
++                if (volume.GetMute(out muted) != 0) return false;
++                return muted != 0;
++            }
++            catch
++            {
++                return false;
++            }
++        }
++
+         void AddSample(List<float> output, float sample, int targetRate)
+         {
+             if (NativeRate == targetRate)
+@@ -657,13 +704,57 @@ namespace DshAudio
+                 string stopFlag = Path.Combine(outDir, "stop.flag");
+                 bool debug = Environment.GetEnvironmentVariable("LC_CAPTURE_DEBUG") == "1";
+                 long lastDebug = 0;
++                // Telemetry for the host: without it the plugin cannot tell "the room
++                // is quiet" from "the endpoint is muted or gone", and the overlay has
++                // no way to warn instead of looking live while nothing arrives.
++                long lastLevel = Environment.TickCount;
++                long lastLoud = Environment.TickCount;
++                long lastMuteCheck = 0;
++                long nextSpeakerTry = 0;
++                long nextMicTry = 0;
++                bool speakerMuted = false;
+ 
+                 while (!File.Exists(stopFlag))
+                 {
+                     speakerBuffer.Clear();
+                     micBuffer.Clear();
+-                    if (speaker != null) speaker.Pump(speakerBuffer, sampleRate);
+-                    if (mic != null) mic.Pump(micBuffer, sampleRate);
++                    bool speakerOk = speaker == null || speaker.Pump(speakerBuffer, sampleRate);
++                    bool micOk = mic == null || mic.Pump(micBuffer, sampleRate);
++
++                    // A default-device change (headphones plugged in, the meeting app
++                    // switching endpoint, sleep/resume) invalidates the stream. Re-open
++                    // it instead of capturing silence for the rest of the meeting.
++                    if (!speakerOk && Environment.TickCount >= nextSpeakerTry)
++                    {
++                        nextSpeakerTry = Environment.TickCount + 2000;
++                        speaker = Rebind(true, speaker, sampleRate, streams);
++                    }
++                    if (!micOk && Environment.TickCount >= nextMicTry)
++                    {
++                        nextMicTry = Environment.TickCount + 2000;
++                        mic = Rebind(false, mic, sampleRate, streams);
++                    }
++
++                    int now = Environment.TickCount;
++                    if (now - lastLevel >= 1000)
++                    {
++                        lastLevel = now;
++                        float speakerPeak = PeakOf(speakerBuffer);
++                        float micPeak = PeakOf(micBuffer);
++                        if (speakerPeak > 0.002f || micPeak > 0.002f) lastLoud = now;
++                        if (now - lastMuteCheck >= 5000)
++                        {
++                            lastMuteCheck = now;
++                            speakerMuted = wantSpeaker && speaker != null && CaptureStream.QuerySpeakerMuted();
++                        }
++                        Console.WriteLine("{\"type\":\"level\",\"speaker\":" + Fixed(speakerPeak) +
++                            ",\"mic\":" + Fixed(micPeak) +
++                            ",\"speakerAlive\":" + (speaker != null ? "true" : "false") +
++                            ",\"micAlive\":" + (mic != null ? "true" : "false") +
++                            ",\"speakerMuted\":" + (speakerMuted ? "true" : "false") +
++                            ",\"silentSeconds\":" + ((now - lastLoud) / 1000) + "}");
++                        Console.Out.Flush();
++                    }
+ 
+                     int count = Math.Max(speakerBuffer.Count, micBuffer.Count);
+                     if (count == 0) { Thread.Sleep(20); continue; }
+@@ -701,6 +792,47 @@ namespace DshAudio
+             }
+         }
+ 
++        /// <summary>Re-open one endpoint after it was invalidated, keeping the take alive.</summary>
++        static CaptureStream Rebind(bool loopback, CaptureStream current, int targetRate, List<CaptureStream> streams)
++        {
++            string name = loopback ? "speaker" : "mic";
++            if (current != null) { try { current.Stop(); } catch { } }
++            streams.RemoveAll(delegate(CaptureStream s) { return s != null && s.Name == name; });
++            try
++            {
++                CaptureStream fresh = CaptureStream.Open(loopback, targetRate);
++                fresh.Start();
++                streams.Add(fresh);
++                Console.WriteLine("{\"type\":\"rebind\",\"stream\":\"" + name + "\",\"ok\":true}");
++                Console.Out.Flush();
++                return fresh;
++            }
++            catch (Exception ex)
++            {
++                Console.WriteLine("{\"type\":\"rebind\",\"stream\":\"" + name + "\",\"ok\":false,\"error\":\"" +
++                    Escape(ex.Message) + "\"}");
++                Console.Out.Flush();
++                return null;
++            }
++        }
++
++        static float PeakOf(List<float> buffer)
++        {
++            float peak = 0f;
++            for (int i = 0; i < buffer.Count; i++)
++            {
++                float value = buffer[i];
++                if (value < 0f) value = -value;
++                if (value > peak) peak = value;
++            }
++            return peak;
++        }
++
++        static string Fixed(float value)
++        {
++            return value.ToString("0.0000", System.Globalization.CultureInfo.InvariantCulture);
++        }
++
+         static string Escape(string value)
+         {
+             if (value == null) return "";
+diff --git a/native/overlay.ps1 b/native/overlay.ps1
+index 19fcc41..64ab959 100644
+--- a/native/overlay.ps1
++++ b/native/overlay.ps1
+@@ -112,8 +112,11 @@ $rowRule = New-Object System.Windows.Controls.RowDefinition
+ $rowRule.Height = [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Pixel)
+ $rowBody = New-Object System.Windows.Controls.RowDefinition
+ $rowBody.Height = [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Star)
++$rowHint = New-Object System.Windows.Controls.RowDefinition
++$rowHint.Height = [System.Windows.GridLength]::Auto
+ $grid.RowDefinitions.Add($rowTools)
+ $grid.RowDefinitions.Add($rowRule)
++$grid.RowDefinitions.Add($rowHint)
+ $grid.RowDefinitions.Add($rowBody)
+ 
+ $tools = New-Object System.Windows.Controls.StackPanel
+@@ -128,6 +131,30 @@ $rule.Fill = $lineBrush
+ $rule.Margin = New-Object System.Windows.Thickness(0, 2, 0, 8)
+ [System.Windows.Controls.Grid]::SetRow($rule, 1)
+ 
++# A one-line audio status strip: when the output is muted, the device is gone, or
++# nothing has been heard for a while, the box says so. Without it the window keeps
++# showing the last captions and looks live while the meeting is being lost.
++$hint = New-Object System.Windows.Controls.TextBlock
++$hint.FontSize = 12
++$hint.TextWrapping = 'Wrap'
++$hint.TextTrimming = 'CharacterEllipsis'
++$hint.MaxHeight = 34
++$hint.Foreground = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.Color]::FromArgb(255, 255, 186, 108))
++$hint.Margin = New-Object System.Windows.Thickness(0, 0, 4, 6)
++$hint.Visibility = 'Collapsed'
++[System.Windows.Controls.Grid]::SetRow($hint, 2)
++$script:hintBlock = $hint
++$script:canUnmute = $false
++$hint.Cursor = [System.Windows.Input.Cursors]::Arrow
++$hint.Add_MouseLeftButtonUp({
++  try {
++    if (-not $script:canUnmute) { return }
++    Invoke-LcApi -Method POST -Path '/command' -Body @{ action = 'unmute' } | Out-Null
++  } catch {
++    Write-OverlayFailure $_
++  }
++})
++
+ # The stock WPF button template paints its own light-blue hover and focus wash,
+ # which reads as a bright chip on this dark card and ignores the brushes set
+ # below. A minimal template keeps the background ours: transparent at rest, a
+@@ -237,7 +264,7 @@ $toolbar.Children.Add($closeButton) | Out-Null
+ $scroll = New-Object System.Windows.Controls.ScrollViewer
+ $scroll.VerticalScrollBarVisibility = 'Hidden'
+ $scroll.HorizontalScrollBarVisibility = 'Disabled'
+-[System.Windows.Controls.Grid]::SetRow($scroll, 2)
++[System.Windows.Controls.Grid]::SetRow($scroll, 3)
+ 
+ $items = New-Object System.Windows.Controls.StackPanel
+ $items.Margin = New-Object System.Windows.Thickness(0, 2, 4, 0)
+@@ -245,6 +272,7 @@ $scroll.Content = $items
+ 
+ $grid.Children.Add($toolbar) | Out-Null
+ $grid.Children.Add($rule) | Out-Null
++$grid.Children.Add($hint) | Out-Null
+ $grid.Children.Add($scroll) | Out-Null
+ $root.Child = $grid
+ $win.Content = $root
+@@ -309,6 +337,9 @@ function Test-OnButton {
+   try {
+     while ($null -ne $node) {
+       if ($node -is [System.Windows.Controls.Button]) { return $true }
++      # The audio status strip is a click target of its own (one-click unmute), so
++      # pressing it must not start a window drag.
++      if ($null -ne $script:hintBlock -and [object]::ReferenceEquals($node, $script:hintBlock)) { return $true }
+       if ($node -is [System.Windows.Media.Visual]) { $node = [System.Windows.Media.VisualTreeHelper]::GetParent($node) }
+       elseif ($node -is [System.Windows.Media.Media3D.Visual3D]) { $node = [System.Windows.Media.Media3D.VisualTreeHelper]::GetParent($node) }
+       else { return $false }
+@@ -529,13 +560,28 @@ function Update-Entries {
+   }
+ 
+   $running = ($state.status -eq 'running' -or $state.status -eq 'starting')
++  # The host explains audio problems in one short sentence; the strip shows it so
++  # a frozen transcript can never be mistaken for a quiet meeting.
++  $hintText = ''
++  if ($null -ne $state.audio -and $null -ne $state.audio.hint) { $hintText = [string]$state.audio.hint }
++  $script:canUnmute = ($null -ne $state.audio -and $state.audio.canUnmute -eq $true)
+   $rows = @($state.entries)
+   $signature = ''
+   foreach ($row in $rows) { $signature += ([string]$row.seq + '|' + [string]$row.text + '|' + [string]$row.translation + ';') }
+-  $signature = [string]$baseSize + '|' + [string]$script:settings.lyricShowSource + '|' + [string]$translate + '|' + [string]$running + '|' + $signature
++  $signature = [string]$baseSize + '|' + [string]$script:settings.lyricShowSource + '|' + [string]$translate + '|' + [string]$running + '|' + $hintText + '|' + $signature
+   if ($signature -eq $script:signature) { return }
+   $script:signature = $signature
+ 
++  if ($hintText -ne '') {
++    # No glyph prefix: this file is read as ANSI by Windows PowerShell, so any
++    # non-ASCII literal here would come out as a question mark.
++    $hint.Text = $hintText
++    $hint.Cursor = if ($script:canUnmute) { [System.Windows.Input.Cursors]::Hand } else { [System.Windows.Input.Cursors]::Arrow }
++    $hint.Visibility = 'Visible'
++  } else {
++    $hint.Visibility = 'Collapsed'
++  }
++
+   $items.Children.Clear()
+   if ($rows.Count -eq 0) {
+     $idle = if ($running) { [string]$labels.listening } else { [string]$labels.idle }
+@@ -581,6 +627,12 @@ function Update-Entries {
+       }
+     }
+     $scroll.ScrollToEnd()
++    # Wrapped rows only reach their final height on the next layout pass, so the
++    # first ScrollToEnd can stop short of the newest line and leave the view above
++    # it. Re-pin once layout has settled; both calls are cheap and idempotent.
++    $scroll.Dispatcher.BeginInvoke(
++      [System.Windows.Threading.DispatcherPriority]::Loaded,
++      [Action]{ $scroll.ScrollToEnd() }) | Out-Null
+   }
+ }
+ 
+@@ -606,6 +658,45 @@ $timer.Add_Tick({
+ })
+ $timer.Start()
+ 
++# Following the newest line must not depend on the render path getting its layout
++# right on the first try: wrapped rows only reach their final height a frame later,
++# and a slower or differently scaled machine can land the first ScrollToEnd short.
++# This watchdog re-pins the view whenever it sits above the newest line, so a long
++# meeting can never leave the transcript frozen near the top of the box.
++$followTimer = New-Object System.Windows.Threading.DispatcherTimer
++$followTimer.Interval = [TimeSpan]::FromMilliseconds(1000)
++$followTimer.Add_Tick({
++  try {
++    if (-not $script:running) { return }
++    if ($scroll.ScrollableHeight -gt 2 -and $scroll.VerticalOffset -lt ($scroll.ScrollableHeight - 2)) {
++      $scroll.ScrollToEnd()
++    }
++  } catch { }
++})
++$followTimer.Start()
++
++# One line of state on disk: the only way to diagnose a box on someone else's
++# machine without asking them to run anything. Overwritten, never appended.
++$diagTimer = New-Object System.Windows.Threading.DispatcherTimer
++$diagTimer.Interval = [TimeSpan]::FromMilliseconds(5000)
++$diagTimer.Add_Tick({
++  try {
++    $path = Join-Path $env:TEMP 'lc-overlay-diag.log'
++    $dpi = '?'
++    try { $dpi = [string][int]([System.Windows.Media.VisualTreeHelper]::GetDpi($win).DpiScaleX * 100) } catch { $dpi = '?' }
++    $line = 'ts=' + (Get-Date -Format 'HH:mm:ss') +
++      ' rows=' + [string]$items.Children.Count +
++      ' extent=' + [string][int]$scroll.ExtentHeight +
++      ' viewport=' + [string][int]$scroll.ViewportHeight +
++      ' offset=' + [string][int]$scroll.VerticalOffset +
++      ' scrollable=' + [string][int]$scroll.ScrollableHeight +
++      ' win=' + [string][int]$win.Width + 'x' + [string][int]$win.Height +
++      ' dpi=' + $dpi
++    Set-Content -LiteralPath $path -Value $line -Encoding ASCII -ErrorAction SilentlyContinue
++  } catch { }
++})
++$diagTimer.Start()
++
+ # A geometry change is persisted once the drag/resize has settled.
+ $geomTimer = New-Object System.Windows.Threading.DispatcherTimer
+ $geomTimer.Interval = [TimeSpan]::FromMilliseconds(1200)
+diff --git a/package.json b/package.json
+index 371bd63..ac3be5b 100644
+--- a/package.json
++++ b/package.json
+@@ -1,6 +1,6 @@
+-{
++﻿{
+   "name": "dsh-live-captions",
+-  "version": "1.1.1",
++  "version": "1.1.2",
+   "description": "Live multilingual captions in DeepSeek Harness: local SenseVoice recognition of system audio and the microphone, per-line translation, a system always-on-top caption overlay, and one-click meeting minutes. Windows x64 and macOS (Apple Silicon/Intel).",
+   "type": "module",
+   "license": "MIT",
+diff --git a/native/unmute.ps1 b/native/unmute.ps1
+new file mode 100644
+--- /dev/null
++++ b/native/unmute.ps1
+@@ -0,0 +1,92 @@
++# Unmute the default output endpoint, in one click.
++#
++# WASAPI loopback captures the stream *after* the mute, so a muted speaker is
++# indistinguishable from a quiet room: the captions simply stop arriving. The
++# overlay offers this so nobody has to hunt through the Windows volume mixer in
++# the middle of a meeting.
++$ErrorActionPreference = 'Stop'
++
++$cs = @'
++using System;
++using System.Runtime.InteropServices;
++
++namespace DshAudioMute
++{
++    internal enum EDataFlow { Render = 0 }
++    internal enum ERole { Multimedia = 1 }
++
++    [Flags]
++    internal enum CLSCTX : uint { ALL = 0x17 }
++
++    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
++    internal class MMDeviceEnumerator { }
++
++    // Only the two methods reached below are declared: a COM vtable is read in
++    // order, so a prefix of it is enough for the calls this file makes.
++    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
++    internal interface IMMDeviceEnumerator
++    {
++        int EnumAudioEndpoints(EDataFlow dataFlow, uint stateMask, out IntPtr devices);
++        int GetDefaultAudioEndpoint(EDataFlow dataFlow, ERole role, out IMMDevice device);
++    }
++
++    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
++    internal interface IMMDevice
++    {
++        int Activate(ref Guid iid, CLSCTX clsCtx, IntPtr activationParams,
++                     [MarshalAs(UnmanagedType.IUnknown)] out object iface);
++    }
++
++    [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
++    internal interface IAudioEndpointVolume
++    {
++        int RegisterControlChangeNotify(IntPtr notify);
++        int UnregisterControlChangeNotify(IntPtr notify);
++        int GetChannelCount(out uint count);
++        int SetMasterVolumeLevel(float level, IntPtr context);
++        int SetMasterVolumeLevelScalar(float level, IntPtr context);
++        int GetMasterVolumeLevel(out float level);
++        int GetMasterVolumeLevelScalar(out float level);
++        int SetChannelVolumeLevel(uint channel, float level, IntPtr context);
++        int SetChannelVolumeLevelScalar(uint channel, float level, IntPtr context);
++        int GetChannelVolumeLevel(uint channel, out float level);
++        int GetChannelVolumeLevelScalar(uint channel, out float level);
++        int SetMute(int mute, IntPtr context);
++        int GetMute(out int mute);
++    }
++
++    public static class Mute
++    {
++        public static string Unmute()
++        {
++            try
++            {
++                var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumerator());
++                IMMDevice device;
++                int hr = enumerator.GetDefaultAudioEndpoint(EDataFlow.Render, ERole.Multimedia, out device);
++                if (hr != 0) return "{\"ok\":false,\"error\":\"no default render endpoint\"}";
++                object raw;
++                Guid iid = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A");
++                hr = device.Activate(ref iid, CLSCTX.ALL, IntPtr.Zero, out raw);
++                if (hr != 0) return "{\"ok\":false,\"error\":\"Activate(IAudioEndpointVolume) failed\"}";
++                var volume = (IAudioEndpointVolume)raw;
++                hr = volume.SetMute(0, IntPtr.Zero);
++                if (hr != 0) return "{\"ok\":false,\"error\":\"SetMute failed\"}";
++                int muted;
++                volume.GetMute(out muted);
++                float level;
++                volume.GetMasterVolumeLevelScalar(out level);
++                string scalar = level.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture);
++                return "{\"ok\":true,\"muted\":" + (muted != 0 ? "true" : "false") + ",\"volume\":" + scalar + "}";
++            }
++            catch (Exception ex)
++            {
++                return "{\"ok\":false,\"error\":\"" + ex.Message.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"}";
++            }
++        }
++    }
++}
++'@
++
++Add-Type -TypeDefinition $cs -Language CSharp | Out-Null
++[DshAudioMute.Mute]::Unmute()

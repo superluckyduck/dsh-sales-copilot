@@ -1,0 +1,3 @@
+# 补丁文件按原样存储：core.autocrlf 会把工作区 LF 转成 CRLF，转过的 .patch 用
+# git apply 打不上去（行尾不一致）。这里显式关闭该文件的换行转换。
+*.patch -text

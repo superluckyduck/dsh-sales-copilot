@@ -112,8 +112,11 @@ $rowRule = New-Object System.Windows.Controls.RowDefinition
 $rowRule.Height = [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Pixel)
 $rowBody = New-Object System.Windows.Controls.RowDefinition
 $rowBody.Height = [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Star)
+$rowHint = New-Object System.Windows.Controls.RowDefinition
+$rowHint.Height = [System.Windows.GridLength]::Auto
 $grid.RowDefinitions.Add($rowTools)
 $grid.RowDefinitions.Add($rowRule)
+$grid.RowDefinitions.Add($rowHint)
 $grid.RowDefinitions.Add($rowBody)
 
 $tools = New-Object System.Windows.Controls.StackPanel
@@ -127,6 +130,30 @@ $rule.Height = 1
 $rule.Fill = $lineBrush
 $rule.Margin = New-Object System.Windows.Thickness(0, 2, 0, 8)
 [System.Windows.Controls.Grid]::SetRow($rule, 1)
+
+# A one-line audio status strip: when the output is muted, the device is gone, or
+# nothing has been heard for a while, the box says so. Without it the window keeps
+# showing the last captions and looks live while the meeting is being lost.
+$hint = New-Object System.Windows.Controls.TextBlock
+$hint.FontSize = 12
+$hint.TextWrapping = 'Wrap'
+$hint.TextTrimming = 'CharacterEllipsis'
+$hint.MaxHeight = 34
+$hint.Foreground = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.Color]::FromArgb(255, 255, 186, 108))
+$hint.Margin = New-Object System.Windows.Thickness(0, 0, 4, 6)
+$hint.Visibility = 'Collapsed'
+[System.Windows.Controls.Grid]::SetRow($hint, 2)
+$script:hintBlock = $hint
+$script:canUnmute = $false
+$hint.Cursor = [System.Windows.Input.Cursors]::Arrow
+$hint.Add_MouseLeftButtonUp({
+  try {
+    if (-not $script:canUnmute) { return }
+    Invoke-LcApi -Method POST -Path '/command' -Body @{ action = 'unmute' } | Out-Null
+  } catch {
+    Write-OverlayFailure $_
+  }
+})
 
 # The stock WPF button template paints its own light-blue hover and focus wash,
 # which reads as a bright chip on this dark card and ignores the brushes set
@@ -237,7 +264,7 @@ $toolbar.Children.Add($closeButton) | Out-Null
 $scroll = New-Object System.Windows.Controls.ScrollViewer
 $scroll.VerticalScrollBarVisibility = 'Hidden'
 $scroll.HorizontalScrollBarVisibility = 'Disabled'
-[System.Windows.Controls.Grid]::SetRow($scroll, 2)
+[System.Windows.Controls.Grid]::SetRow($scroll, 3)
 
 $items = New-Object System.Windows.Controls.StackPanel
 $items.Margin = New-Object System.Windows.Thickness(0, 2, 4, 0)
@@ -245,6 +272,7 @@ $scroll.Content = $items
 
 $grid.Children.Add($toolbar) | Out-Null
 $grid.Children.Add($rule) | Out-Null
+$grid.Children.Add($hint) | Out-Null
 $grid.Children.Add($scroll) | Out-Null
 $root.Child = $grid
 $win.Content = $root
@@ -309,6 +337,9 @@ function Test-OnButton {
   try {
     while ($null -ne $node) {
       if ($node -is [System.Windows.Controls.Button]) { return $true }
+      # The audio status strip is a click target of its own (one-click unmute), so
+      # pressing it must not start a window drag.
+      if ($null -ne $script:hintBlock -and [object]::ReferenceEquals($node, $script:hintBlock)) { return $true }
       if ($node -is [System.Windows.Media.Visual]) { $node = [System.Windows.Media.VisualTreeHelper]::GetParent($node) }
       elseif ($node -is [System.Windows.Media.Media3D.Visual3D]) { $node = [System.Windows.Media.Media3D.VisualTreeHelper]::GetParent($node) }
       else { return $false }
@@ -529,12 +560,27 @@ function Update-Entries {
   }
 
   $running = ($state.status -eq 'running' -or $state.status -eq 'starting')
+  # The host explains audio problems in one short sentence; the strip shows it so
+  # a frozen transcript can never be mistaken for a quiet meeting.
+  $hintText = ''
+  if ($null -ne $state.audio -and $null -ne $state.audio.hint) { $hintText = [string]$state.audio.hint }
+  $script:canUnmute = ($null -ne $state.audio -and $state.audio.canUnmute -eq $true)
   $rows = @($state.entries)
   $signature = ''
   foreach ($row in $rows) { $signature += ([string]$row.seq + '|' + [string]$row.text + '|' + [string]$row.translation + ';') }
-  $signature = [string]$baseSize + '|' + [string]$script:settings.lyricShowSource + '|' + [string]$translate + '|' + [string]$running + '|' + $signature
+  $signature = [string]$baseSize + '|' + [string]$script:settings.lyricShowSource + '|' + [string]$translate + '|' + [string]$running + '|' + $hintText + '|' + $signature
   if ($signature -eq $script:signature) { return }
   $script:signature = $signature
+
+  if ($hintText -ne '') {
+    # No glyph prefix: this file is read as ANSI by Windows PowerShell, so any
+    # non-ASCII literal here would come out as a question mark.
+    $hint.Text = $hintText
+    $hint.Cursor = if ($script:canUnmute) { [System.Windows.Input.Cursors]::Hand } else { [System.Windows.Input.Cursors]::Arrow }
+    $hint.Visibility = 'Visible'
+  } else {
+    $hint.Visibility = 'Collapsed'
+  }
 
   $items.Children.Clear()
   if ($rows.Count -eq 0) {
@@ -581,6 +627,12 @@ function Update-Entries {
       }
     }
     $scroll.ScrollToEnd()
+    # Wrapped rows only reach their final height on the next layout pass, so the
+    # first ScrollToEnd can stop short of the newest line and leave the view above
+    # it. Re-pin once layout has settled; both calls are cheap and idempotent.
+    $scroll.Dispatcher.BeginInvoke(
+      [System.Windows.Threading.DispatcherPriority]::Loaded,
+      [Action]{ $scroll.ScrollToEnd() }) | Out-Null
   }
 }
 
@@ -605,6 +657,45 @@ $timer.Add_Tick({
   }
 })
 $timer.Start()
+
+# Following the newest line must not depend on the render path getting its layout
+# right on the first try: wrapped rows only reach their final height a frame later,
+# and a slower or differently scaled machine can land the first ScrollToEnd short.
+# This watchdog re-pins the view whenever it sits above the newest line, so a long
+# meeting can never leave the transcript frozen near the top of the box.
+$followTimer = New-Object System.Windows.Threading.DispatcherTimer
+$followTimer.Interval = [TimeSpan]::FromMilliseconds(1000)
+$followTimer.Add_Tick({
+  try {
+    if (-not $script:running) { return }
+    if ($scroll.ScrollableHeight -gt 2 -and $scroll.VerticalOffset -lt ($scroll.ScrollableHeight - 2)) {
+      $scroll.ScrollToEnd()
+    }
+  } catch { }
+})
+$followTimer.Start()
+
+# One line of state on disk: the only way to diagnose a box on someone else's
+# machine without asking them to run anything. Overwritten, never appended.
+$diagTimer = New-Object System.Windows.Threading.DispatcherTimer
+$diagTimer.Interval = [TimeSpan]::FromMilliseconds(5000)
+$diagTimer.Add_Tick({
+  try {
+    $path = Join-Path $env:TEMP 'lc-overlay-diag.log'
+    $dpi = '?'
+    try { $dpi = [string][int]([System.Windows.Media.VisualTreeHelper]::GetDpi($win).DpiScaleX * 100) } catch { $dpi = '?' }
+    $line = 'ts=' + (Get-Date -Format 'HH:mm:ss') +
+      ' rows=' + [string]$items.Children.Count +
+      ' extent=' + [string][int]$scroll.ExtentHeight +
+      ' viewport=' + [string][int]$scroll.ViewportHeight +
+      ' offset=' + [string][int]$scroll.VerticalOffset +
+      ' scrollable=' + [string][int]$scroll.ScrollableHeight +
+      ' win=' + [string][int]$win.Width + 'x' + [string][int]$win.Height +
+      ' dpi=' + $dpi
+    Set-Content -LiteralPath $path -Value $line -Encoding ASCII -ErrorAction SilentlyContinue
+  } catch { }
+})
+$diagTimer.Start()
 
 # A geometry change is persisted once the drag/resize has settled.
 $geomTimer = New-Object System.Windows.Threading.DispatcherTimer
