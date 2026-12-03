@@ -445,6 +445,9 @@ function normalizeMessage(raw) {
     id: typeof raw.id === 'string' && raw.id !== '' ? raw.id : randomUUID(),
     speaker: raw.speaker === 'sales' ? 'sales' : raw.speaker === 'note' ? 'note' : 'customer',
     name: String(raw.name ?? '').trim(),
+    // Who actually produced the line. Speaker alone cannot tell them apart once
+    // the user types on the side the AI normally plays.
+    author: raw.author === 'ai' ? 'ai' : raw.author === 'me' ? 'me' : '',
     text,
     at: typeof raw.at === 'string' ? raw.at : nowIso(),
   }
@@ -1229,6 +1232,7 @@ export function registerApi({ ctx, store, log, realtime, meetingRunner, llm, ove
               speaker: String(body.speaker ?? 'sales'),
               text: String(body.text ?? ''),
               name: String(body.name ?? ''),
+              author: 'me',
             })
             json(response, 200, { ok: true, meeting: result.meeting, message: result.message })
             return
@@ -1251,6 +1255,7 @@ export function registerApi({ ctx, store, log, realtime, meetingRunner, llm, ove
               speaker,
               text: turn.text,
               name: speaker === 'sales' ? 'AI 销售' : turn.role.name,
+              author: 'ai',
             })
             json(response, 200, { ok: true, speaker, role: turn.role ?? null, fallback: turn.fallback === true, meeting: result.meeting, message: result.message })
             return
@@ -1426,6 +1431,7 @@ export function registerApi({ ctx, store, log, realtime, meetingRunner, llm, ove
               speaker,
               text: heard,
               name: speaker === 'customer' ? '我（语音·客户）' : '我（语音·销售）',
+              author: 'me',
             })
             json(response, 200, { ok: true, heard, translation, speaker, meeting: result.meeting, message: result.message })
             return

@@ -454,6 +454,7 @@ window.__ModuleLoader__.load({
       const [meta, setMeta] = useState(null)
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState('')
+      const [settled, setSettled] = useState('')
       const timer = useRef(null)
       const seq = useRef(0)
 
@@ -467,11 +468,13 @@ window.__ModuleLoader__.load({
           if (seq.current !== id) return
           setMatches(data.matches ?? [])
           setMeta({ tookMs: data.tookMs ?? 0 })
+          setSettled(text)
         } catch (failure) {
           if (seq.current !== id) return
           setError(failure.message)
           setMatches([])
           setMeta(null)
+          setSettled('')
         } finally {
           if (seq.current === id) setBusy(false)
         }
@@ -485,8 +488,12 @@ window.__ModuleLoader__.load({
           setMatches([])
           setMeta(null)
           setBusy(false)
+          setSettled('')
           return undefined
         }
+        // 从敲字这一刻就算“检索中”，避免 debounce 的 220ms 里闪出「没有命中」空态
+        seq.current += 1 // 作废在途请求，防止旧结果把 busy 提前清掉再次闪空态
+        setBusy(true)
         timer.current = window.setTimeout(() => {
           timer.current = null
           void run(text)
@@ -521,7 +528,7 @@ window.__ModuleLoader__.load({
           h('span', { style: { marginLeft: 'auto' } }, '命中率越高越接近客户原话'),
         ),
         error !== '' ? h('div', { ...s.banner, marginTop: 12 }, error) : null,
-        matches.length === 0 && query.trim().length >= 2 && !busy && error === ''
+        matches.length === 0 && query.trim().length >= 2 && !busy && error === '' && settled === query.trim()
           ? h('div', { style: { ...s.empty, marginTop: 12 } }, '没有命中。', h('br'), '把客户原话换个说法，或到「问答库」补一条。')
           : null,
         query.trim().length < 2
@@ -1273,6 +1280,7 @@ window.__ModuleLoader__.load({
       const [voiceBusy, setVoiceBusy] = useState(false)
       const [voiceRoom, setVoiceRoom] = useState(null)
       const [voiceLang, setVoiceLang] = useState('auto')
+      const [autoReply, setAutoReply] = useState(true)
 
       const refreshVoiceRoom = async () => {
         try {
@@ -1288,6 +1296,13 @@ window.__ModuleLoader__.load({
         const id = setInterval(() => void refreshVoiceRoom(), 1000)
         return () => clearInterval(id)
       }, [])
+
+      useEffect(() => {
+        if (meeting === null) return
+        // Start on the side the user really plays in this mode, otherwise a typed
+        // line is filed under the AI and the summary cannot tell who said what.
+        setSpeaker(meeting.mode === 'user-customer' ? 'customer' : 'sales')
+      }, [meeting?.id])
 
       const loadLists = async () => {
         try {
@@ -1370,6 +1385,14 @@ window.__ModuleLoader__.load({
           })
           setMeeting(payload.meeting)
           setDraft('')
+          const aiSide = meeting.mode === 'user-customer' ? 'sales' : 'customer'
+          // Typing your own side should be answered immediately, the way the voice
+          // loop already behaves; scripted AI lines are left alone.
+          if (autoReply && speaker !== aiSide) {
+            const reply = await api('/meeting/turn', { method: 'POST', body: JSON.stringify({ id: meeting.id }) })
+            setMeeting(reply.meeting)
+            if (autoSpeak) void speakText(reply.message?.text)
+          }
         })
 
       const speakText = async (text, lang) => {
@@ -1577,14 +1600,19 @@ window.__ModuleLoader__.load({
               : null,
             messages.map((message) => {
               const aiSide = meeting.mode === 'user-customer' ? 'sales' : 'customer'
-              const isAi = message.speaker === aiSide
+              // author says who really produced the line; speaker alone mixes up
+              // "me typing as sales" with "AI sales" in user-customer mode.
+              const isAi = message.author === 'ai'
+                || (message.author !== 'me' && message.speaker === aiSide)
               let label
-              if (message.speaker === 'sales') {
-                label = meeting.mode === 'user-customer' && isAi ? 'AI 销售' : '我（销售）'
-              } else if (message.speaker === 'customer') {
-                label = isAi ? `AI 客户${message.name ? ` · ${message.name}` : ''}` : '我（客户）'
-              } else {
+              if (message.speaker === 'note') {
                 label = message.name || '备注'
+              } else if (isAi) {
+                label = message.speaker === 'sales'
+                  ? 'AI 销售'
+                  : `AI 客户${message.name ? ` · ${message.name}` : ''}`
+              } else {
+                label = message.speaker === 'sales' ? '我（销售）' : '我（客户）'
               }
               return h(
                 'div',
@@ -1615,6 +1643,12 @@ window.__ModuleLoader__.load({
               { style: ROOM.row },
               h('button', { type: 'button', style: speaker === 'sales' ? s.btnPrimary : s.btn, onClick: () => setSpeaker('sales') }, '我演销售'),
               h('button', { type: 'button', style: speaker === 'customer' ? s.btnPrimary : s.btn, onClick: () => setSpeaker('customer') }, '我演客户'),
+              h('button', {
+                type: 'button',
+                style: s.btn,
+                title: '我说完一句后，AI 自动接一句（语音对练一直是这个行为）',
+                onClick: () => setAutoReply((current) => !current),
+              }, autoReply ? '接话：开' : '接话：关'),
               h('span', { style: { flex: 1 } }),
               h('button', { type: 'button', style: s.btnPrimary, disabled: busy !== '', onClick: send }, busy === 'send' ? '发送中…' : '发送'),
             ),
